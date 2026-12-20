@@ -1,0 +1,44 @@
+[project]
+name = "sentinel-llm"
+version = "0.1.0"
+description = "Local-first, OpenAI-compatible LLM gateway with asynchronous SSE streaming"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.119,<1",
+    "httpx>=0.28.1,<1",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2.10,<3",
+    "structlog>=25.4,<27",
+    "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.17,<3",
+    "pytest>=8.4,<10",
+    "pytest-asyncio>=1.1,<2",
+    "ruff>=0.13,<1",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src", "tests"]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

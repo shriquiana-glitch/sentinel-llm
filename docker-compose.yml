@@ -1,0 +1,36 @@
+name: sentinel-llm
+services:
+  gateway:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SENTINEL_UPSTREAM_BASE_URL: ${SENTINEL_UPSTREAM_BASE_URL:-http://ollama:11434/v1}
+      SENTINEL_UPSTREAM_API_KEY: ${SENTINEL_UPSTREAM_API_KEY:-}
+      SENTINEL_CONNECT_TIMEOUT_S: ${SENTINEL_CONNECT_TIMEOUT_S:-5}
+      SENTINEL_READ_TIMEOUT_S: ${SENTINEL_READ_TIMEOUT_S:-120}
+      SENTINEL_WRITE_TIMEOUT_S: ${SENTINEL_WRITE_TIMEOUT_S:-15}
+      SENTINEL_POOL_TIMEOUT_S: ${SENTINEL_POOL_TIMEOUT_S:-5}
+      SENTINEL_MAX_CONNECTIONS: ${SENTINEL_MAX_CONNECTIONS:-100}
+      SENTINEL_MAX_KEEPALIVE_CONNECTIONS: ${SENTINEL_MAX_KEEPALIVE_CONNECTIONS:-20}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  ollama:
+    image: ollama/ollama:0.12.3
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  models:
