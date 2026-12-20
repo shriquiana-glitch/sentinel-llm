@@ -7,6 +7,19 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:-redis://redis:6379/0}
+      SENTINEL_RATE_CAPACITY: ${SENTINEL_RATE_CAPACITY:-60}
+      SENTINEL_RATE_REFILL_PER_S: ${SENTINEL_RATE_REFILL_PER_S:-1}
+      SENTINEL_BREAKER_FAILURES: ${SENTINEL_BREAKER_FAILURES:-3}
+      SENTINEL_BREAKER_COOLDOWN_S: ${SENTINEL_BREAKER_COOLDOWN_S:-30}
+      SENTINEL_PROBE_LEASE_S: ${SENTINEL_PROBE_LEASE_S:-180}
+      SENTINEL_MAX_RETRIES: ${SENTINEL_MAX_RETRIES:-0}
+      SENTINEL_BACKOFF_S: ${SENTINEL_BACKOFF_S:-0.1}
+      SENTINEL_ROUTE_THRESHOLD: ${SENTINEL_ROUTE_THRESHOLD:-0.76}
+      SENTINEL_ROUTE_MAX_CHARS: ${SENTINEL_ROUTE_MAX_CHARS:-1400}
+      SENTINEL_PROVIDERS:
+      SENTINEL_ROUTES:
+      SENTINEL_ROUTE_EXAMPLES:
       SENTINEL_CACHE_ENABLED: ${SENTINEL_CACHE_ENABLED:-true}
       SENTINEL_CACHE_THRESHOLD: ${SENTINEL_CACHE_THRESHOLD:-0.95}
       SENTINEL_CACHE_TTL_S: ${SENTINEL_CACHE_TTL_S:-600}
@@ -33,6 +46,15 @@ services:
       interval: 15s
       timeout: 3s
       retries: 3
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
 
   qdrant:
     image: qdrant/qdrant:v1.20.1

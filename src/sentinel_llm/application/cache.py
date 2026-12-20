@@ -41,7 +41,7 @@ class Lookup:
 
 
 class SemanticCache(Protocol):
-    async def lookup(self, scope: str, query: str) -> Lookup: ...
+    async def lookup(self, scope: str, query: str, vector: list[float] | None = None) -> Lookup: ...
 
     async def store(self, lookup: Lookup, answer: str) -> None: ...
 
@@ -104,11 +104,13 @@ def safe_answer(text: str) -> bool:
     )
 
 
-async def find(cache: SemanticCache, chat: ChatRequest, info: CacheInfo) -> Lookup | None:
+async def find(
+    cache: SemanticCache, chat: ChatRequest, info: CacheInfo, vector: list[float] | None = None
+) -> Lookup | None:
     if info.no_store or (scope := cache_scope(chat, info.audience)) is None:
         return None
     try:
-        result = await cache.lookup(*scope)
+        result = await cache.lookup(*scope, vector)
     except Exception as exc:
         structlog.get_logger().warning("cache_lookup_failed", failure=type(exc).__name__)
         return None

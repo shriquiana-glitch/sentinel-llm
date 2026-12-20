@@ -48,8 +48,43 @@ class LocalEncoder:
         return [float(value) for value in next(iter(self._model.embed([text])))]
 
 
+class SharedEmbeddings:
+    def __init__(self, directory: Path, encoder: Encoder | None) -> None:
+        self.directory = directory
+        self.encoder = encoder
+        self._lock = asyncio.Lock()
+        self._inference = asyncio.Semaphore(2)
+        self._failed = False
+
+    async def load(self) -> Encoder:
+        async with self._lock:
+            if self._failed:
+                raise ValueError("Local embeddings unavailable")
+            if self.encoder is None:
+                try:
+                    self.encoder = await asyncio.to_thread(LocalEncoder, self.directory)
+                except Exception:
+                    self._failed = True
+                    raise
+            return self.encoder
+
+    async def vector(self, text: str) -> list[float]:
+        encoder = await self.load()
+        async with self._inference:
+            vector = await asyncio.to_thread(encoder.encode, text)
+        if (
+            len(vector) != encoder.dimension
+            or not all(map(math.isfinite, vector))
+            or not any(vector)
+        ):
+            raise ValueError("Invalid embedding")
+        return vector
+
+
 class QdrantCache:
-    def __init__(self, client: AsyncQdrantClient, encoder: Encoder, config: Settings) -> None:
+    def __init__(
+        self, client: AsyncQdrantClient, encoder: SharedEmbeddings, config: Settings
+    ) -> None:
         self.client = client
         self.encoder = encoder
         self.threshold = config.cache_threshold
@@ -65,7 +100,6 @@ class QdrantCache:
         )
         self._order: deque[tuple[float, str]] = deque()
         self._write_lock = asyncio.Lock()
-        self._inference = asyncio.Semaphore(2)
         self._last_cleanup = 0.0
 
     async def initialize(self) -> None:
@@ -73,7 +107,7 @@ class QdrantCache:
             await self.client.create_collection(
                 collection_name=_COLLECTION,
                 vectors_config=models.VectorParams(
-                    size=self.encoder.dimension, distance=models.Distance.COSINE
+                    size=(await self.encoder.load()).dimension, distance=models.Distance.COSINE
                 ),
             )
         if not self.local:
@@ -83,16 +117,10 @@ class QdrantCache:
             ):
                 await self.client.create_payload_index(_COLLECTION, field, schema)
 
-    async def lookup(self, scope: str, query: str) -> Lookup:
+    async def lookup(self, scope: str, query: str, vector: list[float] | None = None) -> Lookup:
         scope = digest([self.namespace, scope])
-        async with self._inference:
-            vector = await asyncio.to_thread(self.encoder.encode, query)
-        if (
-            len(vector) != self.encoder.dimension
-            or not all(map(math.isfinite, vector))
-            or not any(vector)
-        ):
-            raise ValueError("Invalid embedding")
+        if vector is None:
+            vector = await self.encoder.vector(query)
         result = await self.client.query_points(
             collection_name=_COLLECTION,
             query=vector,
@@ -148,7 +176,7 @@ class QdrantCache:
 
 @asynccontextmanager
 async def open_cache(
-    config: Settings, encoder: Encoder | None
+    config: Settings, encoder: SharedEmbeddings
 ) -> AsyncIterator[SemanticCache | None]:
     if not config.cache_enabled:
         yield None
@@ -158,8 +186,7 @@ async def open_cache(
     cache: QdrantCache | None = None
     try:
         try:
-            if encoder is None:
-                encoder = await asyncio.to_thread(LocalEncoder, config.embedding_dir)
+            await encoder.load()
             if config.qdrant_url is None:
                 client = AsyncQdrantClient(":memory:")
             else:

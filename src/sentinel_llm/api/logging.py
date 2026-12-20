@@ -47,12 +47,21 @@ class RequestLog:
         try:
             await self.app(scope, receive, send_logged)
         finally:
+            state = scope.get("state", {})
+            trace = state.get("routing")
             structlog.get_logger().info(
                 "http_request",
                 request_id=request_id,
                 route=getattr(scope.get("route"), "path", None),
                 method=scope["method"],
                 status=status,
+                tier=getattr(trace, "route", None),
+                provider=getattr(trace, "provider", None),
+                circuit=getattr(trace, "circuit", None),
+                skipped_open=getattr(trace, "skipped_open", 0),
+                attempts=getattr(trace, "attempts", 0),
+                fallback=getattr(trace, "fallback", False),
+                rate_backend=getattr(state.get("limit"), "backend", None),
                 completed=completed,
                 error_code=scope.get("state", {}).get("error_code"),
                 guardrail_rule=scope.get("state", {}).get("guardrail_rule"),

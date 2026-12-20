@@ -55,7 +55,7 @@ For the optional Compose deployment, provision the weights on the host, start Qd
 ```powershell
 docker compose --profile vector up -d qdrant
 $env:SENTINEL_QDRANT_URL = "http://qdrant:6333"
-docker compose --profile vector up -d --build gateway ollama
+docker compose --profile vector up -d --build gateway ollama redis
 ```
 
 For the default in-memory deployment, leave the URL unset. See [local development](local-development.md) for Ollama setup and chat examples.

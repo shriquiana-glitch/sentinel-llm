@@ -10,12 +10,14 @@ dependencies = [
     "pydantic>=2.11,<3",
     "pydantic-settings>=2.10,<3",
     "qdrant-client>=1.15,<2",
+    "redis>=6.4,<8",
     "structlog>=25.4,<27",
     "uvicorn>=0.35,<1",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.31,<3",
     "mypy>=1.17,<3",
     "pytest>=8.4,<10",
     "pytest-asyncio>=1.1,<2",

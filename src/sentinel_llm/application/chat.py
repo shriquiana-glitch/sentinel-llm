@@ -38,6 +38,7 @@ class GatewayError(Exception):
         *,
         retry_after: str | None = None,
         rule: str | None = None,
+        transient: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -45,6 +46,7 @@ class GatewayError(Exception):
         self.message = message
         self.retry_after = retry_after
         self.rule = rule
+        self.transient = transient
 
     def payload(self) -> dict[str, dict[str, str | None]]:
         return {

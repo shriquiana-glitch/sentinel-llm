@@ -1,6 +1,6 @@
 # Run Sentinel-LLM locally
 
-The gateway exposes `POST /v1/chat/completions` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep the service on loopback. Caller authentication and spending limits are still absent. [Security guardrails](security.md) run on every chat request.
+The gateway exposes `POST /v1/chat/completions` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep the service on loopback. Caller authentication and spending limits are still absent. Read about [security guardrails](security.md) and [routing, rate limits and recovery](routing-and-resilience.md).
 
 ## Run without containers
 
@@ -19,7 +19,7 @@ The model installer verifies the local FastEmbed weights. Skip it to run the pro
 
 ## Run with Compose
 
-Docker Compose starts an isolated Ollama service with a persistent model volume. Only the gateway publishes a host port. Model downloads require network access.
+Docker Compose starts a private Redis service and an isolated Ollama service with a persistent model volume. Only the gateway publishes a host port. Model downloads require network access.
 
 ```powershell
 docker compose config --quiet

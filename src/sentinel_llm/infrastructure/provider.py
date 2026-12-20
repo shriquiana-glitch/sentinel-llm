@@ -55,20 +55,21 @@ def _status_error(response: httpx.Response) -> GatewayError:
             "rate_limit_error" if status == 429 else "upstream_unavailable",
             "Provider temporarily unavailable.",
             retry_after=retry if retry.isascii() and retry.isdigit() else None,
+            transient=True,
         )
     if status in {400, 404, 413, 422}:
         return GatewayError(status, "upstream_rejected", "Provider rejected the chat request.")
     if status in {408, 504}:
-        return GatewayError(504, "upstream_timeout", "Provider timed out.")
-    return GatewayError(502, "upstream_error", "Provider request failed.")
+        return GatewayError(504, "upstream_timeout", "Provider timed out.", transient=True)
+    return GatewayError(502, "upstream_error", "Provider request failed.", transient=status >= 500)
 
 
 def _transport_error(error: httpx.HTTPError) -> GatewayError:
     if isinstance(error, httpx.PoolTimeout):
         return GatewayError(503, "gateway_busy", "Connection pool exhausted.")
     if isinstance(error, httpx.TimeoutException):
-        return GatewayError(504, "upstream_timeout", "Provider timed out.")
-    return GatewayError(502, "upstream_unavailable", "Provider connection failed.")
+        return GatewayError(504, "upstream_timeout", "Provider timed out.", transient=True)
+    return GatewayError(502, "upstream_unavailable", "Provider connection failed.", transient=True)
 
 
 def _invalid_response() -> GatewayError:
@@ -92,7 +93,9 @@ async def _events(response: httpx.Response) -> AsyncIterator[bytes]:
             lines.clear()
     except httpx.HTTPError as exc:
         raise _transport_error(exc) from exc
-    raise GatewayError(502, "incomplete_stream", "Provider stream ended unexpectedly.")
+    raise GatewayError(
+        502, "incomplete_stream", "Provider stream ended unexpectedly.", transient=True
+    )
 
 
 class OpenAIProvider:

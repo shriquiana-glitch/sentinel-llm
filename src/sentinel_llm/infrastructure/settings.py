@@ -1,8 +1,40 @@
+import re
 from pathlib import Path
 from typing import Self
 
-from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from sentinel_llm.domain.routing import Target
+
+
+def valid_url(url: AnyHttpUrl) -> AnyHttpUrl:
+    if any(v is not None for v in (url.username, url.password, url.query, url.fragment)):
+        raise ValueError("Use a provider base URL without credentials, query or fragment")
+    return url
+
+
+def valid_key(value: SecretStr) -> SecretStr:
+    if any(not 33 <= ord(char) <= 126 for char in value.get_secret_value()):
+        raise ValueError("Invalid provider key format")
+    return value
+
+
+class ProviderSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_url: AnyHttpUrl
+    api_key: SecretStr = SecretStr("")
+
+    _url = field_validator("base_url")(valid_url)
+    _key = field_validator("api_key")(valid_key)
 
 
 class Settings(BaseSettings):
@@ -16,6 +48,29 @@ class Settings(BaseSettings):
 
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434/v1")
     upstream_api_key: SecretStr = SecretStr("")
+    providers: dict[str, ProviderSettings] = {}
+    routes: dict[str, tuple[Target, ...]] = {
+        "simple": (Target(model="qwen2.5:0.5b"), Target(model="qwen2.5:7b")),
+        "complex": (Target(model="qwen2.5:7b"), Target(model="qwen2.5:0.5b")),
+    }
+    route_examples: dict[str, tuple[str, ...]] = {
+        "simple": ("Translate this sentence to English.", "Summarize this email.", "Hello"),
+        "complex": (
+            "Analyze the tradeoffs of a distributed system.",
+            "Find the root cause of a race condition.",
+            "Solve a multi-step logic problem.",
+        ),
+    }
+    route_threshold: float = Field(default=0.76, gt=0, le=1)
+    route_max_chars: int = Field(default=1400, gt=0)
+    redis_url: SecretStr | None = None
+    rate_capacity: int = Field(default=60, ge=1, le=1000000)
+    rate_refill_per_s: float = Field(default=1.0, ge=0.001, le=1000000)
+    breaker_failures: int = Field(default=3, ge=1)
+    breaker_cooldown_s: float = Field(default=30, gt=0)
+    probe_lease_s: float = Field(default=180, gt=0)
+    max_retries: int = Field(default=0, ge=0, le=3)
+    backoff_s: float = Field(default=0.1, ge=0, le=10)
     restore_pii: bool = False
     cache_enabled: bool = True
     embedding_dir: Path = Path(".models/bge-small-en-v1.5")
@@ -30,22 +85,28 @@ class Settings(BaseSettings):
     max_connections: int = Field(default=100, gt=0)
     max_keepalive_connections: int = Field(default=20, ge=0)
 
-    @field_validator("upstream_base_url")
-    @classmethod
-    def validate_base_url(cls, url: AnyHttpUrl) -> AnyHttpUrl:
-        if any(v is not None for v in (url.username, url.password, url.query, url.fragment)):
-            raise ValueError("Use a provider base URL without credentials, query or fragment")
-        return url
-
-    @field_validator("upstream_api_key")
-    @classmethod
-    def validate_api_key(cls, value: SecretStr) -> SecretStr:
-        if any(not 33 <= ord(char) <= 126 for char in value.get_secret_value()):
-            raise ValueError("Invalid provider key format")
-        return value
+    _url = field_validator("upstream_base_url")(valid_url)
+    _key = field_validator("upstream_api_key")(valid_key)
 
     @model_validator(mode="after")
     def validate_pool(self) -> Self:
         if self.max_keepalive_connections > self.max_connections:
             raise ValueError("Keep-alive pool cannot exceed the connection limit")
+        if "default" in self.providers or "auto" in self.routes:
+            raise ValueError("Provider default and route auto are reserved")
+        for name in (*self.routes, *self.providers):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+                raise ValueError("Use short ASCII aliases for routes and providers")
+        if not {"simple", "complex"} <= self.routes.keys():
+            raise ValueError("Routes must define simple and complex")
+        for targets in self.routes.values():
+            if not targets or len(targets) > 8 or len(set(targets)) != len(targets):
+                raise ValueError("Each route must contain one to eight distinct targets")
+            if any(t.provider not in self.providers and t.provider != "default" for t in targets):
+                raise ValueError("Unknown route provider")
+        if not self.route_examples or any(
+            name not in self.routes or not examples or any(not text.strip() for text in examples)
+            for name, examples in self.route_examples.items()
+        ):
+            raise ValueError("Provide non-empty examples for configured routes")
         return self

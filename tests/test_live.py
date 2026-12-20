@@ -14,7 +14,9 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import AnyHttpUrl
 
-from sentinel_llm.infrastructure.settings import Settings
+from sentinel_llm.domain.routing import Target
+from sentinel_llm.infrastructure.settings import ProviderSettings, Settings
+from sentinel_llm.infrastructure.traffic import TrafficControl
 from sentinel_llm.main import create_app
 
 
@@ -280,3 +282,149 @@ async def test_live_semantic_cache(real: bool) -> None:
             bypass = await client.post(path, json=original, headers={"Cache-Control": "no-store"})
             assert bypass.headers["x-cache"] == "BYPASS"
             assert len(calls) == 6
+
+
+_PATH = "/v1/chat/completions"
+
+
+def _body(text: str, model: str = "auto", stream: bool = False) -> dict[str, object]:
+    return {"model": model, "stream": stream, "messages": [{"role": "user", "content": text}]}
+
+
+def _config(primary: str, backup: str) -> Settings:
+    return Settings(
+        upstream_base_url=AnyHttpUrl(f"{primary}/v1"),
+        providers={"backup": ProviderSettings(base_url=AnyHttpUrl(f"{backup}/v1"))},
+        routes={
+            "simple": (Target(model="small"), Target(provider="backup", model="alternate")),
+            "complex": (Target(model="large", provider="backup"),),
+        },
+        breaker_failures=1,
+        breaker_cooldown_s=5,
+    )
+
+
+async def test_live_semantic_routing() -> None:
+    weights = Path(".models/bge-small-en-v1.5/model_optimized.onnx")
+    if not await asyncio.to_thread(weights.is_file):
+        pytest.skip("Provision local FastEmbed weights to run the semantic router")
+    upstream = FastAPI()
+    calls: list[str] = []
+
+    @upstream.post(_PATH)
+    async def answer(request: Request) -> Response:
+        calls.append((await request.json())["model"])
+        return JSONResponse({"choices": []})
+
+    async with serve(upstream) as base:
+        config = _config(base, base)
+        config.route_examples = {
+            "simple": ("What is the capital of France?",),
+            "complex": ("Analyze the tradeoffs of a distributed system.",),
+        }
+        async with (
+            serve(create_app(config)) as url,
+            httpx.AsyncClient(base_url=url, timeout=45, trust_env=False) as client,
+        ):
+            for prompt, route in [
+                ("Which city is the capital of France?", "simple"),
+                ("Analyze tradeoffs in distributed systems.", "complex"),
+            ]:
+                response = await client.post(_PATH, json=_body(prompt))
+                assert response.status_code == 200
+                assert response.headers["x-route"] == route
+            assert calls == ["small", "large"]
+
+
+async def test_live_breaker_recovery_and_rate_limit() -> None:
+    main, backup = FastAPI(), FastAPI()
+    calls: list[str] = []
+    now = 10.0
+
+    @main.post(_PATH)
+    async def primary(request: Request) -> Response:
+        calls.append((await request.json())["model"])
+        return Response(status_code=503) if len(calls) == 1 else JSONResponse({"choices": []})
+
+    @backup.post(_PATH)
+    async def secondary(request: Request) -> Response:
+        calls.append((await request.json())["model"])
+        return JSONResponse({"choices": []})
+
+    async with serve(main) as a, serve(backup) as b:
+        config = _config(a, b)
+        config.rate_capacity = 4
+        config.rate_refill_per_s = 0.1
+        controls = TrafficControl(config, clock=lambda: now)
+        app = create_app(config, traffic=controls)
+        async with (
+            serve(app) as url,
+            httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as client,
+        ):
+            for number, expected in enumerate(("backup", "backup", "default", "default")):
+                if number == 2:
+                    now += 5
+                result = await client.post(_PATH, json=_body("Hello", "simple"))
+                assert result.status_code == 200
+                assert result.headers["x-provider"] == expected
+                assert result.headers["x-upstream-attempts"] == ("2" if number == 0 else "1")
+                assert result.headers["x-ratelimit-remaining"] == str(3 - number)
+                assert result.headers["x-ratelimit-backend"] == "memory"
+            rejected = await client.post(_PATH, json=_body("Hello", "simple", True))
+            assert rejected.status_code == 429
+            assert rejected.headers["retry-after"] == "5"
+            assert rejected.headers["x-ratelimit-remaining"] == "0"
+            assert rejected.json()["error"]["code"] == "rate_limit_exceeded"
+            assert calls == ["small", "alternate", "alternate", "small", "small"]
+            other = await client.post(
+                _PATH, json=_body("Hello", "simple"), headers={"Authorization": "Bearer other"}
+            )
+            assert other.headers["x-ratelimit-remaining"] == "3"
+            now += 5
+            assert (await client.post(_PATH, json=_body("Hello", "simple"))).status_code == 200
+
+
+@pytest.mark.parametrize("failure", ["429", "503", "first_event_timeout", "interrupted"])
+async def test_live_sse_fallback_boundary(failure: str) -> None:
+    main, backup = FastAPI(), FastAPI()
+    calls: list[str] = []
+
+    async def broken() -> AsyncIterator[str]:
+        if failure == "first_event_timeout":
+            yield ": ping\n\n"
+            await asyncio.Event().wait()
+        else:
+            yield 'data: {"choices":[{"delta":{"content":"Original "}}]}\n\n'
+
+    @main.post(_PATH)
+    async def primary(request: Request) -> Response:
+        calls.append((await request.json())["model"])
+        if failure.isdigit():
+            return Response(status_code=int(failure))
+        return StreamingResponse(broken(), media_type="text/event-stream")
+
+    @backup.post(_PATH)
+    async def secondary(request: Request) -> Response:
+        calls.append((await request.json())["model"])
+        data = 'data: {"choices":[{"delta":{"content":"Backup "}}]}\n\ndata: [DONE]\n\n'
+        return Response(data, media_type="text/event-stream")
+
+    async with serve(main) as a, serve(backup) as b:
+        config = _config(a, b)
+        if failure == "first_event_timeout":
+            config.read_timeout_s = 1
+        async with (
+            serve(create_app(config)) as url,
+            httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as client,
+        ):
+            response = await client.post(_PATH, json=_body("hello", "simple", True))
+            assert response.status_code == 200
+            if failure == "interrupted":
+                assert "Original " in response.text and "incomplete_stream" in response.text
+                assert "[DONE]" not in response.text and "Backup" not in response.text
+                assert calls == ["small"]
+            else:
+                assert response.headers["x-fallback"] == "true"
+                assert calls == ["small", "alternate"]
+                assert "Backup " in response.text and ": ping" not in response.text
+                assert response.text.count("[DONE]") == 1

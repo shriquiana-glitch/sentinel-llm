@@ -5,18 +5,27 @@ from contextlib import asynccontextmanager
 
 from pydantic import JsonValue
 
-from sentinel_llm.application.cache import Answer, CacheInfo, SemanticCache, capture, find, replay
+from sentinel_llm.application.cache import (
+    Answer,
+    CacheInfo,
+    SemanticCache,
+    capture,
+    digest,
+    find,
+    replay,
+)
 from sentinel_llm.application.chat import (
-    ChatProvider,
     ChatResult,
     Completion,
     EventStream,
     GatewayError,
 )
+from sentinel_llm.application.dispatch import Dispatcher, Trace
 from sentinel_llm.application.responses import protect_json, protect_stream
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.domain.injection import detect
 from sentinel_llm.domain.privacy import SECRET_FIELDS, Privacy
+from sentinel_llm.domain.routing import SemanticRouter
 
 
 def _strings(value: JsonValue) -> Iterator[str]:
@@ -86,14 +95,22 @@ class GuardedProvider:
     """Only masked requests can reach the transport. Maps live through stream close."""
 
     def __init__(
-        self, provider: ChatProvider, *, restore: bool, cache: SemanticCache | None = None
+        self,
+        provider: Dispatcher,
+        router: SemanticRouter,
+        *,
+        restore: bool,
+        cache: SemanticCache | None = None,
     ) -> None:
         self._provider = provider
+        self._router = router
         self._restore = restore
         self._cache = cache
 
     @asynccontextmanager
-    async def complete(self, chat: ChatRequest, info: CacheInfo) -> AsyncIterator[ChatResult]:
+    async def complete(
+        self, chat: ChatRequest, info: CacheInfo, trace: Trace
+    ) -> AsyncIterator[ChatResult]:
         privacy = Privacy(self._restore)
         data = _prepare(chat)
         rule, masked = await asyncio.gather(
@@ -104,15 +121,21 @@ class GuardedProvider:
             raise GatewayError(
                 403, "prompt_injection", "Request blocked by security policy.", rule=rule
             )
+        plan = await self._router.plan(masked)
+        primary = plan.targets[0]
+        trace.route = plan.tier
+        trace.provider = primary.provider
+        info.audience = digest([info.audience, self._provider.endpoints[primary.provider].identity])
+        routed = masked.model_copy(update={"model": primary.model})
         cache = self._cache
         lookup = None
         if cache is not None and not privacy.has_entities:
-            lookup = await find(cache, masked, info)
+            lookup = await find(cache, routed, info, plan.vector)
             if lookup is not None and lookup.answer is not None:
-                yield replay(masked, lookup.answer)
+                yield replay(routed, lookup.answer)
                 return
-        async with self._provider.complete(masked) as result:
-            if not result.cacheable:
+        async with self._provider.complete(routed, plan, trace) as result:
+            if not result.cacheable or trace.fallback:
                 info.status = "BYPASS"
                 lookup = None
             if isinstance(result, Completion):
