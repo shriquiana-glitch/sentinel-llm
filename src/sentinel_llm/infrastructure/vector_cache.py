@@ -1,0 +1,175 @@
+"""Local CPU embeddings and an async Qdrant cosine index."""
+
+import asyncio
+import math
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from time import time
+from typing import Protocol
+from uuid import uuid4
+
+import structlog
+from qdrant_client import AsyncQdrantClient, models
+
+from sentinel_llm.application.cache import Lookup, SemanticCache, digest
+from sentinel_llm.infrastructure.download_model import FILES, verified
+from sentinel_llm.infrastructure.settings import Settings
+
+_MODEL = "BAAI/bge-small-en-v1.5"
+_COLLECTION = "sentinel_chat_bge_small_en_v15_v1"
+
+
+class Encoder(Protocol):
+    @property
+    def dimension(self) -> int: ...
+
+    def encode(self, text: str) -> list[float]: ...
+
+
+class LocalEncoder:
+    dimension = 384
+
+    def __init__(self, directory: Path) -> None:
+        if not all(verified(directory / name, checksum) for name, checksum in FILES.items()):
+            raise ValueError("Missing or invalid FastEmbed model")
+        from fastembed import TextEmbedding
+
+        self._model = TextEmbedding(
+            model_name=_MODEL,
+            specific_model_path=str(directory),
+            local_files_only=True,
+            threads=1,
+            providers=["CPUExecutionProvider"],
+        )
+
+    def encode(self, text: str) -> list[float]:
+        return [float(value) for value in next(iter(self._model.embed([text])))]
+
+
+class QdrantCache:
+    def __init__(self, client: AsyncQdrantClient, encoder: Encoder, config: Settings) -> None:
+        self.client = client
+        self.encoder = encoder
+        self.threshold = config.cache_threshold
+        self.ttl = config.cache_ttl_s
+        self.capacity = config.cache_max_entries
+        self.local = config.qdrant_url is None
+        self.namespace = digest(
+            [
+                _MODEL,
+                str(config.upstream_base_url),
+                config.upstream_api_key.get_secret_value(),
+            ]
+        )
+        self._order: deque[tuple[float, str]] = deque()
+        self._write_lock = asyncio.Lock()
+        self._inference = asyncio.Semaphore(2)
+        self._last_cleanup = 0.0
+
+    async def initialize(self) -> None:
+        if not await self.client.collection_exists(_COLLECTION):
+            await self.client.create_collection(
+                collection_name=_COLLECTION,
+                vectors_config=models.VectorParams(
+                    size=self.encoder.dimension, distance=models.Distance.COSINE
+                ),
+            )
+        if not self.local:
+            for field, schema in (
+                ("scope", models.PayloadSchemaType.KEYWORD),
+                ("expires", models.PayloadSchemaType.FLOAT),
+            ):
+                await self.client.create_payload_index(_COLLECTION, field, schema)
+
+    async def lookup(self, scope: str, query: str) -> Lookup:
+        scope = digest([self.namespace, scope])
+        async with self._inference:
+            vector = await asyncio.to_thread(self.encoder.encode, query)
+        if (
+            len(vector) != self.encoder.dimension
+            or not all(map(math.isfinite, vector))
+            or not any(vector)
+        ):
+            raise ValueError("Invalid embedding")
+        result = await self.client.query_points(
+            collection_name=_COLLECTION,
+            query=vector,
+            limit=1,
+            with_payload=True,
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(key="scope", match=models.MatchValue(value=scope)),
+                    models.FieldCondition(key="expires", range=models.Range(gt=time())),
+                ]
+            ),
+        )
+        if not result.points:
+            return Lookup(scope, vector, None, None)
+        point = result.points[0]
+        payload = point.payload or {}
+        if payload.get("scope") != scope or not math.isfinite(point.score):
+            raise ValueError("Invalid vector result")
+        score = max(-1.0, min(1.0, point.score))
+        text = payload.get("answer")
+        hit = isinstance(text, str) and score >= self.threshold
+        return Lookup(scope, vector, score, text if hit else None)
+
+    async def store(self, lookup: Lookup, answer: str) -> None:
+        async with self._write_lock:
+            now = time()
+            if self.local:
+                evict: list[models.ExtendedPointId] = []
+                for expires, identifier in self._order:
+                    if expires > now and len(self._order) - len(evict) < self.capacity:
+                        break
+                    evict.append(identifier)
+                if evict:
+                    await self.client.delete(
+                        _COLLECTION, points_selector=models.PointIdsList(points=evict), wait=True
+                    )
+                    for _ in evict:
+                        self._order.popleft()
+            elif now - self._last_cleanup >= 60:
+                expired = models.FieldCondition(key="expires", range=models.Range(lte=now))
+                await self.client.delete(_COLLECTION, points_selector=models.Filter(must=[expired]))
+                self._last_cleanup = now
+            identifier = str(uuid4())
+            point = models.PointStruct(
+                id=identifier,
+                vector=lookup.vector,
+                payload={"scope": lookup.scope, "answer": answer, "expires": now + self.ttl},
+            )
+            await self.client.upsert(_COLLECTION, points=[point], wait=True)
+            if self.local:
+                self._order.append((now + self.ttl, identifier))
+
+
+@asynccontextmanager
+async def open_cache(
+    config: Settings, encoder: Encoder | None
+) -> AsyncIterator[SemanticCache | None]:
+    if not config.cache_enabled:
+        yield None
+        return
+    log = structlog.get_logger()
+    client: AsyncQdrantClient | None = None
+    cache: QdrantCache | None = None
+    try:
+        try:
+            if encoder is None:
+                encoder = await asyncio.to_thread(LocalEncoder, config.embedding_dir)
+            if config.qdrant_url is None:
+                client = AsyncQdrantClient(":memory:")
+            else:
+                client = AsyncQdrantClient(url=str(config.qdrant_url), timeout=3)
+            candidate = QdrantCache(client, encoder, config)
+            await candidate.initialize()
+            cache = candidate
+        except Exception as exc:
+            log.warning("cache_unavailable", failure=type(exc).__name__)
+        yield cache
+    finally:
+        if client is not None:
+            await client.close()

@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Self
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
@@ -16,6 +17,12 @@ class Settings(BaseSettings):
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434/v1")
     upstream_api_key: SecretStr = SecretStr("")
     restore_pii: bool = False
+    cache_enabled: bool = True
+    embedding_dir: Path = Path(".models/bge-small-en-v1.5")
+    cache_threshold: float = Field(default=0.95, gt=0, le=1)
+    cache_ttl_s: int = Field(default=600, gt=0)
+    cache_max_entries: int = Field(default=1000, gt=0)
+    qdrant_url: AnyHttpUrl | None = None
     connect_timeout_s: float = Field(default=5, gt=0)
     read_timeout_s: float = Field(default=120, gt=0)
     write_timeout_s: float = Field(default=15, gt=0)

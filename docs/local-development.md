@@ -8,11 +8,14 @@ Install Python 3.12 and uv. Start Ollama locally and download a model once. Subs
 
 ```powershell
 uv sync --locked
+uv run --locked python -m sentinel_llm.infrastructure.download_model
 ollama pull qwen2.5:0.5b
 uv run uvicorn sentinel_llm.main:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 Open [Swagger UI](http://127.0.0.1:8000/docs) or use the requests below.
+
+The model installer verifies the local FastEmbed weights. Skip it to run the proxy without caching. See [semantic cache](semantic-cache.md) for the offline TCP demo, isolation rules and optional Qdrant server.
 
 ## Run with Compose
 
@@ -20,6 +23,7 @@ Docker Compose starts an isolated Ollama service with a persistent model volume.
 
 ```powershell
 docker compose config --quiet
+uv run --locked python -m sentinel_llm.infrastructure.download_model
 docker compose up -d --build --wait
 docker compose exec ollama ollama pull qwen2.5:0.5b
 docker compose ps

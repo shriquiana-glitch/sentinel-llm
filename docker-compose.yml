@@ -2,9 +2,18 @@ name: sentinel-llm
 services:
   gateway:
     build: .
+    volumes:
+      - ./.models:/app/.models:ro
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      SENTINEL_CACHE_ENABLED: ${SENTINEL_CACHE_ENABLED:-true}
+      SENTINEL_CACHE_THRESHOLD: ${SENTINEL_CACHE_THRESHOLD:-0.95}
+      SENTINEL_CACHE_TTL_S: ${SENTINEL_CACHE_TTL_S:-600}
+      SENTINEL_CACHE_MAX_ENTRIES: ${SENTINEL_CACHE_MAX_ENTRIES:-1000}
+      SENTINEL_QDRANT_URL:
+      FASTEMBED_CACHE_PATH: /tmp/fastembed
+      HF_HOME: /tmp/huggingface
       SENTINEL_RESTORE_PII: ${SENTINEL_RESTORE_PII:-false}
       SENTINEL_UPSTREAM_BASE_URL: ${SENTINEL_UPSTREAM_BASE_URL:-http://ollama:11434/v1}
       SENTINEL_UPSTREAM_API_KEY: ${SENTINEL_UPSTREAM_API_KEY:-}
@@ -15,6 +24,8 @@ services:
       SENTINEL_MAX_CONNECTIONS: ${SENTINEL_MAX_CONNECTIONS:-100}
       SENTINEL_MAX_KEEPALIVE_CONNECTIONS: ${SENTINEL_MAX_KEEPALIVE_CONNECTIONS:-20}
     read_only: true
+    tmpfs:
+      - /tmp
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -22,6 +33,12 @@ services:
       interval: 15s
       timeout: 3s
       retries: 3
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.1
+    profiles: ["vector"]
+    volumes:
+      - vectors:/qdrant/storage
 
   ollama:
     image: ollama/ollama:0.12.3
@@ -35,3 +52,4 @@ services:
 
 volumes:
   models:
+  vectors:

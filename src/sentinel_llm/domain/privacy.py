@@ -92,6 +92,10 @@ class Privacy:
             self._outputs[marker] = value if restorable else f"[REDACTED_{kind}]"
         return self._markers[key]
 
+    @property
+    def has_entities(self) -> bool:
+        return bool(self._markers)
+
     def mask(self, text: str, *, allow_restore: bool = True) -> str:
         return _replace(text, lambda kind, value: self._token(kind, value, allow_restore))
 

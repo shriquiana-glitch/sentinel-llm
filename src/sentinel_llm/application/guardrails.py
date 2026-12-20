@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from pydantic import JsonValue
 
+from sentinel_llm.application.cache import Answer, CacheInfo, SemanticCache, capture, find, replay
 from sentinel_llm.application.chat import (
     ChatProvider,
     ChatResult,
@@ -84,12 +85,15 @@ def _protected(data: dict[str, JsonValue], privacy: Privacy) -> ChatRequest:
 class GuardedProvider:
     """Only masked requests can reach the transport. Maps live through stream close."""
 
-    def __init__(self, provider: ChatProvider, *, restore: bool) -> None:
+    def __init__(
+        self, provider: ChatProvider, *, restore: bool, cache: SemanticCache | None = None
+    ) -> None:
         self._provider = provider
         self._restore = restore
+        self._cache = cache
 
     @asynccontextmanager
-    async def complete(self, chat: ChatRequest) -> AsyncIterator[ChatResult]:
+    async def complete(self, chat: ChatRequest, info: CacheInfo) -> AsyncIterator[ChatResult]:
         privacy = Privacy(self._restore)
         data = _prepare(chat)
         rule, masked = await asyncio.gather(
@@ -100,9 +104,26 @@ class GuardedProvider:
             raise GatewayError(
                 403, "prompt_injection", "Request blocked by security policy.", rule=rule
             )
+        cache = self._cache
+        lookup = None
+        if cache is not None and not privacy.has_entities:
+            lookup = await find(cache, masked, info)
+            if lookup is not None and lookup.answer is not None:
+                yield replay(masked, lookup.answer)
+                return
         async with self._provider.complete(masked) as result:
+            if not result.cacheable:
+                info.status = "BYPASS"
+                lookup = None
             if isinstance(result, Completion):
                 body = protect_json(json.loads(result.body), privacy)
+                if cache is not None and lookup is not None:
+                    answer = Answer()
+                    answer.record(body, stream=False)
+                    await answer.commit(cache, lookup)
                 yield Completion(json.dumps(body, ensure_ascii=False).encode())
             else:
-                yield EventStream(protect_stream(result.events, privacy))
+                events = protect_stream(result.events, privacy)
+                if cache is not None and lookup is not None:
+                    events = capture(events, cache, lookup)
+                yield EventStream(events)

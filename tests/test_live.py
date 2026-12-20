@@ -5,6 +5,7 @@ import json
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -190,3 +191,92 @@ async def test_live_guardrails(restore: bool, capsys: pytest.CaptureFixture[str]
     logs = capsys.readouterr().out
     for value in (email, card, key):
         assert value not in logs and value not in "".join(received)
+
+
+class TestEmbeddings:
+    dimension = 2
+
+    def encode(self, text: str) -> list[float]:
+        return [0.0, 1.0] if "sourdough" in text else [1.0, 0.0]
+
+
+@pytest.mark.parametrize("real", [False, True], ids=["offline", "fastembed"])
+async def test_live_semantic_cache(real: bool) -> None:
+    """Run the full HTTP path with local Qdrant, optionally with provisioned ONNX weights."""
+    weights = Path(".models/bge-small-en-v1.5/model_optimized.onnx")
+    if real and not await asyncio.to_thread(weights.is_file):
+        pytest.skip("Provision BGE Small with python -m sentinel_llm.infrastructure.download_model")
+    backend = FastAPI()
+    path = "/v1/chat/completions"
+    calls: list[str] = []
+    answer = "Paris is the capital of France. " + "Café ☕\n" * 12
+
+    @backend.post(path)
+    async def complete(request: Request) -> Response:
+        data = await request.json()
+        calls.append(data["messages"][-1]["content"])
+        message = {"role": "assistant", "content": answer}
+        return JSONResponse(
+            {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+        )
+
+    async with serve(backend) as upstream:
+        settings = Settings(
+            upstream_base_url=AnyHttpUrl(f"{upstream}/v1"),
+            cache_enabled=True,
+            cache_threshold=0.95,
+        )
+        app = create_app(settings, encoder=None if real else TestEmbeddings())
+        async with (
+            serve(app) as url,
+            httpx.AsyncClient(base_url=url, timeout=20, trust_env=False) as client,
+        ):
+
+            def chat(query: str, system: str = "Brief") -> dict[str, object]:
+                return {
+                    "model": "local",
+                    "temperature": 0,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": query},
+                    ],
+                }
+
+            original = chat("What is the capital of France?")
+            similar = chat("Which city is the capital of France?")
+            cold = await client.post(path, json=original)
+            assert cold.headers["x-cache"] == "MISS"
+            hit = await client.post(path, json=similar)
+            assert hit.headers["x-cache"] == "HIT"
+            assert float(hit.headers["x-cache-similarity"]) >= settings.cache_threshold
+            assert hit.json()["choices"][0]["message"]["content"] == answer
+            body = {**similar, "stream": True, "stream_options": {"include_usage": True}}
+            async with client.stream("POST", path, json=body) as response:
+                assert response.headers["x-cache"] == "HIT"
+                assert response.headers["content-type"].startswith("text/event-stream")
+                frames = [line async for line in response.aiter_lines() if line]
+            assert frames[-1] == "data: [DONE]"
+            assert all(line.startswith("data: ") for line in frames)
+            events = [json.loads(line[6:]) for line in frames[:-1]]
+            assert len({item["id"] for item in events}) == 1
+            assert all(item["object"] == "chat.completion.chunk" for item in events)
+            assert events[0]["choices"][0]["delta"]["role"] == "assistant"
+            assert events[-1]["usage"]["total_tokens"] == 0
+            assert events[-2]["choices"][0]["finish_reason"] == "stop"
+            content = "".join(item["choices"][0]["delta"]["content"] for item in events[1:-2])
+            assert len(events) >= 5 and content == answer
+            assert len(calls) == 1
+            unrelated = await client.post(path, json=chat("How can I bake a sourdough loaf?"))
+            assert unrelated.headers["x-cache"] == "MISS"
+            assert float(unrelated.headers["x-cache-similarity"]) < settings.cache_threshold
+            for body in (
+                chat("What is the capital of France?", "Detailed"),
+                {**original, "temperature": 1},
+                {**original, "model": "other"},
+            ):
+                isolated = await client.post(path, json=body)
+                assert isolated.headers["x-cache"] == "MISS"
+                assert "x-cache-similarity" not in isolated.headers
+            bypass = await client.post(path, json=original, headers={"Cache-Control": "no-store"})
+            assert bypass.headers["x-cache"] == "BYPASS"
+            assert len(calls) == 6

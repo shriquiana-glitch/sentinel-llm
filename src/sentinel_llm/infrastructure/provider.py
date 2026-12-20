@@ -4,7 +4,13 @@ from contextlib import asynccontextmanager
 
 import httpx
 
-from sentinel_llm.application.chat import ChatResult, Completion, EventStream, GatewayError
+from sentinel_llm.application.chat import (
+    ChatResult,
+    Completion,
+    EventStream,
+    GatewayError,
+    no_store,
+)
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.infrastructure.settings import Settings
 
@@ -108,8 +114,9 @@ class OpenAIProvider:
                 media_type = response.headers.get("content-type", "").partition(";")[0].strip()
                 if media_type.lower() != accept:
                     raise _invalid_response()
+                cacheable = not no_store(response.headers.get("cache-control", ""))
                 if chat.stream:
-                    yield EventStream(_events(response))
+                    yield EventStream(_events(response), cacheable)
                 else:
                     body = await response.aread()
                     try:
@@ -118,6 +125,6 @@ class OpenAIProvider:
                         raise _invalid_response() from exc
                     if not isinstance(result, dict) or not isinstance(result.get("choices"), list):
                         raise _invalid_response()
-                    yield Completion(body)
+                    yield Completion(body, cacheable)
         except httpx.HTTPError as exc:
             raise _transport_error(exc) from exc

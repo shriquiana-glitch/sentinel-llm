@@ -12,18 +12,22 @@ from sentinel_llm.application.chat import GatewayError
 from sentinel_llm.application.guardrails import GuardedProvider
 from sentinel_llm.infrastructure.provider import OpenAIProvider, build_client
 from sentinel_llm.infrastructure.settings import Settings
+from sentinel_llm.infrastructure.vector_cache import Encoder, open_cache
 
 
 def create_app(
-    settings: Settings | None = None, *, transport: httpx.AsyncBaseTransport | None = None
+    settings: Settings | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    encoder: Encoder | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         configure_logging()
         config = settings or Settings()
-        async with build_client(config, transport) as client:
+        async with build_client(config, transport) as client, open_cache(config, encoder) as cache:
             application.state.provider = GuardedProvider(
-                OpenAIProvider(client), restore=config.restore_pii
+                OpenAIProvider(client), restore=config.restore_pii, cache=cache
             )
             yield
 

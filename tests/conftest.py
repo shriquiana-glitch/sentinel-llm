@@ -11,3 +11,5 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         if name.startswith("SENTINEL_"):
             monkeypatch.delenv(name)
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    # Only cache-specific tests opt into embeddings. No implicit model download.
+    monkeypatch.setenv("SENTINEL_CACHE_ENABLED", "false")

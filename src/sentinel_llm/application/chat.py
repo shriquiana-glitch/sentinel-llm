@@ -9,11 +9,17 @@ from sentinel_llm.domain.chat import ChatRequest
 @dataclass(frozen=True, slots=True)
 class Completion:
     body: bytes
+    cacheable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class EventStream:
     events: AsyncIterator[bytes]
+    cacheable: bool = True
+
+
+def no_store(value: str) -> bool:
+    return any(item.partition("=")[0].strip().casefold() == "no-store" for item in value.split(","))
 
 
 type ChatResult = Completion | EventStream

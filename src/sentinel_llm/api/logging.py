@@ -56,5 +56,7 @@ class RequestLog:
                 completed=completed,
                 error_code=scope.get("state", {}).get("error_code"),
                 guardrail_rule=scope.get("state", {}).get("guardrail_rule"),
+                cache=getattr(scope.get("state", {}).get("cache"), "status", None),
+                similarity=getattr(scope.get("state", {}).get("cache"), "similarity", None),
                 duration_ms=round((perf_counter() - start) * 1000, 2),
             )
