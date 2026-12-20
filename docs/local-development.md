@@ -1,6 +1,6 @@
 # Run Sentinel-LLM locally
 
-The gateway exposes `POST /v1/chat/completions` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep the service on loopback. This phase has no caller authentication, spending limits or PII masking.
+The gateway exposes `POST /v1/chat/completions` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep the service on loopback. Caller authentication and spending limits are still absent. [Security guardrails](security.md) run on every chat request.
 
 ## Run without containers
 

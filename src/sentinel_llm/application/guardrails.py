@@ -1,0 +1,108 @@
+import asyncio
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+
+from pydantic import JsonValue
+
+from sentinel_llm.application.chat import (
+    ChatProvider,
+    ChatResult,
+    Completion,
+    EventStream,
+    GatewayError,
+)
+from sentinel_llm.application.responses import protect_json, protect_stream
+from sentinel_llm.domain.chat import ChatRequest
+from sentinel_llm.domain.injection import detect
+from sentinel_llm.domain.privacy import SECRET_FIELDS, Privacy
+
+
+def _strings(value: JsonValue) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _mask(value: JsonValue, privacy: Privacy, path: tuple[str, ...] = ()) -> JsonValue:
+    if isinstance(value, str):
+        if path and path[-1].casefold() in SECRET_FIELDS:
+            return privacy.mask_key(value)
+        return privacy.mask(
+            value,
+            allow_restore=path
+            in {("messages", "user", "content"), ("messages", "user", "content", "text")},
+        )
+    if isinstance(value, dict):
+        if path == ("messages",):
+            path += (str(value["role"]),)
+        return {name: _mask(item, privacy, (*path, name)) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_mask(item, privacy, path) for item in value]
+    return value
+
+
+def _prepare(chat: ChatRequest) -> dict[str, JsonValue]:
+    data: dict[str, JsonValue] = chat.model_dump(mode="json", exclude_unset=True)
+    data.pop("restore_pii", None)
+    messages = data["messages"]
+    assert isinstance(messages, list)
+    for message in messages:
+        assert isinstance(message, dict)
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        # Adjacent text parts form one logical string for both guards.
+        merged: list[JsonValue] = []
+        for item in content:
+            if (
+                isinstance(item, dict)
+                and item.get("type") in ("text", "input_text")
+                and isinstance(text := item.get("text"), str)
+                and merged
+                and isinstance(previous := merged[-1], dict)
+                and previous.get("type") == item["type"]
+                and isinstance(prior := previous.get("text"), str)
+                and previous.keys() == item.keys() == {"type", "text"}
+            ):
+                previous["text"] = prior + text
+            else:
+                merged.append(item)
+        message["content"] = merged
+    return data
+
+
+def _protected(data: dict[str, JsonValue], privacy: Privacy) -> ChatRequest:
+    return ChatRequest.model_validate(_mask(data, privacy))
+
+
+class GuardedProvider:
+    """Only masked requests can reach the transport. Maps live through stream close."""
+
+    def __init__(self, provider: ChatProvider, *, restore: bool) -> None:
+        self._provider = provider
+        self._restore = restore
+
+    @asynccontextmanager
+    async def complete(self, chat: ChatRequest) -> AsyncIterator[ChatResult]:
+        privacy = Privacy(self._restore)
+        data = _prepare(chat)
+        rule, masked = await asyncio.gather(
+            asyncio.to_thread(detect, _strings(data)),
+            asyncio.to_thread(_protected, data, privacy),
+        )
+        if rule:
+            raise GatewayError(
+                403, "prompt_injection", "Request blocked by security policy.", rule=rule
+            )
+        async with self._provider.complete(masked) as result:
+            if isinstance(result, Completion):
+                body = protect_json(json.loads(result.body), privacy)
+                yield Completion(json.dumps(body, ensure_ascii=False).encode())
+            else:
+                yield EventStream(protect_stream(result.events, privacy))

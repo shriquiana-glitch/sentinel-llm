@@ -25,13 +25,20 @@ class ChatProvider(Protocol):
 
 class GatewayError(Exception):
     def __init__(
-        self, status: int, code: str, message: str, *, retry_after: str | None = None
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        retry_after: str | None = None,
+        rule: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.retry_after = retry_after
+        self.rule = rule
 
     def payload(self) -> dict[str, dict[str, str | None]]:
         return {

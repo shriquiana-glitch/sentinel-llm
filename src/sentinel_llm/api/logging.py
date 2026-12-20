@@ -55,5 +55,6 @@ class RequestLog:
                 status=status,
                 completed=completed,
                 error_code=scope.get("state", {}).get("error_code"),
+                guardrail_rule=scope.get("state", {}).get("guardrail_rule"),
                 duration_ms=round((perf_counter() - start) * 1000, 2),
             )

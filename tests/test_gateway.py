@@ -149,7 +149,7 @@ class Chunks(httpx.AsyncByteStream):
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield b': ping\r\n\r\ndata: {"delta":"\xc3'
-        yield b'\xb1"}\r\n\r'
+        yield b'\xb1 "}\r\n\r'
         yield b"\ndata: "
         if self.ending == "success":
             yield b"[DONE]\n\n"
@@ -175,7 +175,7 @@ async def test_sse_boundaries_and_cleanup(ending: str) -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.headers["x-accel-buffering"] == "no"
-    prefix = ': ping\n\ndata: {"delta":"ñ"}\n\n'
+    prefix = ': ping\n\ndata: {"delta":"ñ "}\n\n'
     assert response.text.startswith(prefix)
     tail = response.text.removeprefix(prefix)
     if ending == "success":

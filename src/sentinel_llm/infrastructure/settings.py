@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434/v1")
     upstream_api_key: SecretStr = SecretStr("")
+    restore_pii: bool = False
     connect_timeout_s: float = Field(default=5, gt=0)
     read_timeout_s: float = Field(default=120, gt=0)
     write_timeout_s: float = Field(default=15, gt=0)
