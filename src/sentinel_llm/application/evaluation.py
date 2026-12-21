@@ -100,6 +100,15 @@ class Evaluator:
             metric.labels("scored").inc()
             if drop is not None:
                 metric.labels("drift").inc()
+                if self.ledger.notifier:
+                    self.ledger.notifier.submit(
+                        "quality_drift",
+                        request_id=sample.request_id,
+                        tenant=sample.tenant,
+                        cohort=sample.cohort,
+                        drop=drop,
+                        window=config.drift_window,
+                    )
                 span.add_event("quality_drift", {"quality.drop": drop})
                 structlog.get_logger().warning(
                     "quality_drift",

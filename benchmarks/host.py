@@ -85,7 +85,11 @@ async def gateway(database: Path, upstream: str, tokens: list[str]) -> None:
     ):
         async with serve(app) as (url, server):
             print(url, file=output, flush=True)
-            while await asyncio.to_thread(sys.stdin.readline):
+            while command := await asyncio.to_thread(sys.stdin.readline):
+                if command.strip() == "flush":
+                    await app.state.ledger.writer.flush()
+                    print("flushed", file=output, flush=True)
+                    continue
                 state = server.server_state
                 print(
                     json.dumps(

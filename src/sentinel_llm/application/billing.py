@@ -30,6 +30,7 @@ class Bill:
         self.usage: Usage | None = None
         self.cost: int | None = None
         self._price: Price | None = None
+        self._free_target: Target | None = None
         self._meter: TokenMeter | None = None
         self._started = False
         self._settled = False
@@ -130,13 +131,27 @@ class Bill:
         self._meter = TokenMeter(chat, self._price.encoding if self._price else "cl100k_base")
         self._started = False
         self._settled = False
+        self._free_target = None
         try:
-            await self._reserve(target, amount)
+            if self._price is None or self._price.cost(1, 1) == 0:
+                self._free_target = target
+                self.cohort = digest([target.provider, target.model])
+                self.reserved = 0
+                self.balance = await self.ledger.snapshot(self.user)
+                if self.balance.remaining == 0:
+                    raise GatewayError(
+                        402, "budget_exceeded", "Insufficient API key or tenant budget."
+                    )
+            else:
+                await self._reserve(target, amount)
+                self.ledger.active.add(self.request_id)
             yield chat
         finally:
-            if not self._settled:
-                # Do not leak a hold on cancellation, failed dispatch, or a disconnected SSE client.
-                await asyncio.shield(self._finish(partial=True))
+            try:
+                if not self._settled:
+                    await asyncio.shield(self._finish(partial=True))
+            finally:
+                self.ledger.active.discard(self.request_id)
 
     async def _finish(self, partial: bool = False) -> None:
         if self._settled:
@@ -158,9 +173,21 @@ class Bill:
 
     async def _settle(self) -> None:
         with stage("finops_settlement") as span:
-            self.balance = await self.ledger.finish(
-                self.user, self.request_id, self.usage, self.cost
-            )
+            if self._free_target is not None:
+                if self.usage:
+                    target = self._free_target
+                    self.ledger.record_free(
+                        self.user,
+                        self.request_id,
+                        target.provider,
+                        target.model if self._price else "unpriced",
+                        self.usage,
+                        self.cost,
+                    )
+            else:
+                self.balance = await self.ledger.finish(
+                    self.user, self.request_id, self.usage, self.cost
+                )
             if self.usage:
                 span.set_attribute("gen_ai.usage.input_tokens", self.usage.prompt)
                 span.set_attribute("gen_ai.usage.output_tokens", self.usage.completion)

@@ -18,6 +18,7 @@ from sentinel_llm.application.guardrails import GuardedProvider
 from sentinel_llm.application.traffic import Traffic
 from sentinel_llm.domain.routing import SemanticRouter
 from sentinel_llm.infrastructure.ledger import open_ledger
+from sentinel_llm.infrastructure.notifier import open_notifier
 from sentinel_llm.infrastructure.provider import OpenAIProvider, build_client
 from sentinel_llm.infrastructure.settings import Settings
 from sentinel_llm.infrastructure.telemetry import open_telemetry
@@ -45,8 +46,14 @@ def create_app(
             application.state.traffic = control
             application.state.auth = Authenticator(config)
             application.state.config = config
+            application.state.notifier = await stack.enter_async_context(open_notifier(config))
             application.state.ledger = await stack.enter_async_context(
-                open_ledger(config.database_url.get_secret_value(), getattr(control, "redis", None))
+                open_ledger(
+                    config.database_url.get_secret_value(),
+                    getattr(control, "redis", None),
+                    config=config,
+                    notifier=application.state.notifier,
+                )
             )
             application.state.evaluations = await stack.enter_async_context(
                 open_evaluations(

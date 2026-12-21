@@ -100,6 +100,13 @@ async def launch(
     check(proc.returncode == 0, "Unclean gateway shutdown")
 
 
+async def flush_receipts(proc: asyncio.subprocess.Process) -> None:
+    assert proc.stdout and proc.stdin
+    proc.stdin.write(b"flush\n")
+    result = await asyncio.wait_for(proc.stdout.readline(), 15)
+    check(result.strip() == b"flushed", "Receipt flush failed")
+
+
 async def snapshot(proc: asyncio.subprocess.Process, server: uvicorn.Server) -> dict[str, float]:
     assert proc.stdout and proc.stdin
     proc.stdin.write(b"sample\n")
@@ -235,12 +242,14 @@ async def run(plan: Plan, database: Path) -> dict[str, Any]:
             print("Paired trials", comparison, flush=True)
             warmup = min(15, max(1, plan.seconds // 6))
             await load(client, url, tokens, plan, warmup, "warm", proc, server)
+            await flush_receipts(proc)
             baseline = await snapshot(proc, server)
             before = await asyncio.to_thread(ledger, database)
             initial = provider.calls
             results, elapsed, samples = await load(
                 client, url, tokens, plan, plan.seconds, "load", proc, server
             )
+            await flush_receipts(proc)
             after = await asyncio.to_thread(ledger, database)
             totals = reconcile(before, after, provider.calls - initial, results, plan.tenants)
         await asyncio.sleep(5)

@@ -11,7 +11,7 @@
 
 Sentinel-LLM gives applications a single OpenAI-compatible `POST /v1/chat/completions` endpoint for JSON and streaming responses. It centralizes decisions that otherwise drift across services. Which model should answer? What data can leave the process? Can this tenant afford the request? What happens if a provider fails mid-stream?
 
-The gateway runs locally with Ollama, SQLite and an embedded vector index. Teams can add independent provider endpoints, shared state and background evaluation as they scale. In the [paired TCP benchmark](#benchmarks), median response time reached **8.831 ms for exact hits** and **9.991 ms for repeated semantic hits**. A first paraphrase still took 43.834 ms with local CPU inference.
+The gateway runs locally with Ollama, SQLite and an embedded vector index. Teams can add independent provider endpoints, shared state and background evaluation as they scale. In the [Phase 10 TCP benchmark](#phase-10-under-concurrency), eight concurrent clients across four tenants reached **42.05 requests per second**. Mixed p99 fell from 835.497 ms to **612.409 ms**. In separate single-client trials, median latency was 8.380 ms for exact cache hits and 9.694 ms for repeated semantic hits. The first paraphrase took 43.621 ms at the median with local CPU inference.
 
 [Quickstart](#quickstart) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Engineering decisions](#engineering-decisions) · [Documentation](#documentation)
 
@@ -159,11 +159,17 @@ flowchart TD
 
 **Operations.** `GET /metrics` exposes per-process Prometheus data. Keep this unauthenticated endpoint on a monitoring network. A W3C `traceparent` follows the request to the provider and sampled judge. By default the worker scores 20% of eligible exchanges using a local heuristic. A configured judge receives selected text and may incur separate costs. SQL stores evaluation scores and identifiers without conversation text.
 
+### Ledger and alert operations
+
+- **Receipt batching.** Zero-cost cache hits recheck available funds in SQL before replay. Free usage records enter a bounded queue. A worker commits up to 64 rows every 100 ms or at the batch threshold. Receipt reads on the same worker and graceful shutdown flush outstanding rows. Real charges and budget holds commit immediately.
+- **Recovery.** The gateway reconciles expired pending holds before accepting traffic and then every 60 seconds. The default TTL is 900 seconds. Heartbeats protect long-running requests across workers. Each release produces a structured `budget_hold_expired` event. A settlement or expiry can win once per reservation.
+- **Signed alerts.** Set `SENTINEL_ALERT_WEBHOOK_URL` and a dedicated `SENTINEL_ALERT_WEBHOOK_SECRET` on the gateway and ARQ worker to receive `prompt_injection`, `budget_soft_limit` (80% by default) and `quality_drift`. Delivery runs on a separate bounded queue. See [configuration, failure handling and signature verification](docs/operations.md).
+
 ## Benchmarks
 
 The load generator used real HTTP connections, FastEmbed, local Qdrant and on-disk SQLite on Windows with two logical CPUs and Python 3.12.10. The upstream was a controlled HTTP fixture. Each trial randomized the order of a direct call, a gateway bypass and a semantic hit. **Paired overhead** measures bypass minus direct latency within each trial.
 
-### Before vs. after optimization
+### Historical paired measurements
 
 Each cell reports **p50 / p95 / p99** in milliseconds for a 15 ms simulated provider delay. The [Phase 9 run](docs/benchmark-phase9.json) kept the randomized triplet and added a separate exact replay per trial. The cold probe uses a new scope for each first paraphrase. The model itself was already loaded.
 
@@ -178,11 +184,20 @@ Each cell reports **p50 / p95 / p99** in milliseconds for a 15 ms simulated prov
 
 The median repeated paraphrase improved **84.7%** across runs. L1 skips vector search. Warm L2 reuses the query vector and still checks cosine similarity in Qdrant. Single-digit medians apply only to warm single-client requests. These historical comparisons include differences in host load, HTTP parsing and SQL work. The baseline lacked an exact-hit series.
 
-![Phase 9 paired TCP latency, throughput, modeled spend and gateway RSS](docs/benchmark.png)
+### Phase 10 under concurrency
 
-With **8 concurrent users and 4 tenants**, the gateway handled **5,790 requests in 181.011 s (31.99 RPS)**, including 579 expected 403s. Mixed p50 improved from 447.580 to 248.031 ms. Tail latency regressed from 570.191 to 600.211 ms at p95 and from 807.887 to 835.497 ms at p99. The JSON hit median under load was 65.949 ms. Throughput and single-client latency improved, while contention remains a target for profiling.
+The [Phase 10 report](docs/benchmark-phase10.json) repeats the [Phase 9 workload](docs/benchmark-phase9.json) with eight users, four tenants, 300 paired trials, a 15-second warm-up and 180 seconds of mixed traffic. Both runs used seed 2026, a 15 ms local provider fixture and SQLite on disk. Clients finish their current session after the deadline. Expected injection blocks count toward throughput.
 
-The workload avoided 2,316 provider calls, reducing modeled token spend from USD 1.219374 to USD 0.677430 (**44.44%**). The mix fixes the reuse rate. Gateway RSS went from 292.395 to 295.410 MiB. After cooldown the harness recorded zero active HTTP tasks, queued evaluations and open HTTP connections. A three-minute run cannot rule out slow leaks.
+| Phase | Requests | Expected 403 | p50 ms | p95 ms | p99 ms | Throughput |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9 | 5,790 | 579 | 248.031 | 600.211 | 835.497 | 31.99 RPS |
+| 10 | 7,600 | 760 | 172.342 | 468.033 | 612.409 | 42.05 RPS |
+
+Mixed **p99 fell 26.7%** and **throughput rose 31.5%**. Phase 10 batches free receipts and executes each paid SQLite transaction in one worker call. The measurements cover both changes together. Host load also affects the tail.
+
+![Phase 9 and Phase 10 mixed TCP latency percentiles and throughput](docs/benchmark.png)
+
+The gateway recorded 3,040 cache hits and 3,800 provider calls. The driver reconciled each tenant's charges and receipt counts with zero pending holds. Estimated spend was USD 0.8892 versus USD 1.60056 without caching. The fixed mix determines the 44.44% savings. Gateway RSS changed by +2.442 MiB after cooldown. Active requests, open connections and queued evaluations returned to zero. These local measurements are workload-specific.
 
 ### Historical Phase 7 measurements
 
@@ -210,14 +225,14 @@ Compared with bypass, the median hit was **24.6% slower at 15 ms** and **54.0% f
 
 The workload deliberately produced a 50% hit rate among eligible requests. The cost model used fixed token counts and illustrative prices. No provider was billed. The run showed no sustained RSS increase or retained connections over the measured interval. Longer tests and representative prompts are necessary for production capacity planning.
 
-[Full analysis](docs/benchmarks.md) · [Reproduce the workload](docs/load-testing.md) · [15 ms JSON](docs/benchmark-windows.json) · [100 ms JSON](docs/benchmark-100ms.json) · [Vector chart](docs/benchmark.svg)
+[Full analysis](docs/benchmarks.md) · [Reproduce the workload](docs/load-testing.md) · [15 ms JSON](docs/benchmark-windows.json) · [100 ms JSON](docs/benchmark-100ms.json) · [Historical Phase 9 vector chart](docs/benchmark.svg)
 
 ## Engineering decisions
 
 | Decision | Benefit | Trade-off |
 | --- | --- | --- |
 | Local embeddings and tenant-scoped search | Reuse equivalent prompts without a remote embedding call. | CPU time, per-worker memory and a risk of semantically similar but incorrect matches. |
-| SQL reservations before inference | Concurrent requests cannot reserve the same remaining budget twice. | Extra writes and conservative admission. A crashed process can leave a pending hold for reconciliation. |
+| SQL reservations before inference | Concurrent requests cannot reserve the same remaining budget twice. | Reservations are conservative. Startup and recurring sweeps release stale holds after the configured lease window. |
 | Redis for shared traffic state | Atomic rate-limit and circuit transitions across replicas. | During an outage, process-local fallback may admit an extra burst or probe. |
 | Commit only after upstream data | A failed provider can be replaced before streaming starts. | Once committed, recovery requires a new client request. |
 | Bounded evaluation queue | The client can finish while the judge is still running. | Saturation drops samples. Heuristic and model scores are estimates of quality and risk. |

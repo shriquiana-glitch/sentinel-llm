@@ -12,6 +12,7 @@ from sentinel_llm.api.logging import configure_logging
 from sentinel_llm.application.evaluation import QUEUE, Evaluator, deserialize, serialize
 from sentinel_llm.domain.evaluation import Sample
 from sentinel_llm.infrastructure.ledger import open_ledger
+from sentinel_llm.infrastructure.notifier import open_notifier
 from sentinel_llm.infrastructure.settings import Settings
 from sentinel_llm.infrastructure.telemetry import open_telemetry
 
@@ -30,7 +31,8 @@ async def main() -> None:
         raise SystemExit("The ARQ worker requires SENTINEL_REDIS_URL.")
     async with (
         open_telemetry(config, "sentinel-judge") as telemetry,
-        open_ledger(config.database_url.get_secret_value(), None) as ledger,
+        open_notifier(config) as notifier,
+        open_ledger(config.database_url.get_secret_value(), None, notifier=notifier) as ledger,
         httpx.AsyncClient(timeout=config.judge_timeout_s, trust_env=False) as client,
     ):
         worker = Worker(

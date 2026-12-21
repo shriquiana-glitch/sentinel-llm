@@ -107,6 +107,12 @@ class RequestLog:
                     metrics.observe_cache(info.status)
                 if error in {"prompt_injection", "unsafe_tool_call"}:
                     metrics.blocks.inc()
+                if error == "prompt_injection" and scope["app"].state.notifier:
+                    scope["app"].state.notifier.submit(
+                        "prompt_injection",
+                        request_id=request_id,
+                        tenant=bill.user.tenant if bill else "local",
+                    )
                 if trace and trace.fallback:
                     metrics.fallbacks.inc()
                 if bill and bill.cost is not None:

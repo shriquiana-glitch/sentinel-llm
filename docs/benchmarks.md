@@ -1,12 +1,14 @@
 # Sentinel-LLM performance measurements
 
+The [Phase 10 comparison](../README.md#phase-10-under-concurrency) and [raw data](benchmark-phase10.json) supersede the historical measurements below for current performance planning.
+
 [Reproduction guide](load-testing.md) · [Phase 9 JSON](benchmark-phase9.json) · [Phase 7 JSON](benchmark-windows.json) · [Historical sensitivity run](benchmark-100ms.json)
 
 ![Gateway latency, throughput, simulated spend and sampled resident memory](benchmark.svg)
 
 ## Phase 9 results
 
-The [before and after table](../README.md#before-vs-after-optimization) uses the same 15 ms upstream fixture, four tenant keys and 300 paired trials as Phase 7. The randomized comparison uses a repeated paraphrase. Its vector stays hot and each request still queries Qdrant. A separate exact repeat bypasses both components. Fifty fresh scopes isolate first-paraphrase cost. Each series includes the full HTTP exchange through body consumption.
+The [before and after table](../README.md#historical-paired-measurements) uses the same 15 ms upstream fixture, four tenant keys and 300 paired trials as Phase 7. The randomized comparison uses a repeated paraphrase. Its vector stays hot and each request still queries Qdrant. A separate exact repeat bypasses both components. Fifty fresh scopes isolate first-paraphrase cost. Each series includes the full HTTP exchange through body consumption.
 
 | Phase 9 workload | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: |

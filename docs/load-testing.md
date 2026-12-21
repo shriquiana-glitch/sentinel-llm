@@ -35,6 +35,10 @@ Phase 9 adds a timed exact replay after each triplet and up to 50 separate first
 
 The per-trial overhead is bypass time minus direct time. The report computes p50, p95 and p99 of these signed differences using nearest rank. Subtracting separate p99 values gives a different statistic. These single-client figures include the extra HTTP hop and all gateway features on the bypass path. Compare hit and bypass distributions to estimate the effect of enabling semantic reuse at the tested delay. The results can change direction with a faster or slower provider.
 
+## Phase 10 reproduction
+
+Run `uv run --locked python -m benchmarks.run --pairs 300 --seconds 180 --users 8 --tenants 4 --delay-ms 15 --seed 2026 --out phase10-local.json`. The [captured result](benchmark-phase10.json) uses the same plan as Phase 9. An IPC flush barrier runs immediately before each SQL snapshot delimiting mixed traffic. This prevents warm-up receipts leaking into the measured counts and ensures the last batch is visible. The barriers are outside the client latency and elapsed time measurements. Paid settlements always commit on the request path.
+
 ## Sustained load
 
 After a mixed warm-up of up to 15 seconds, each virtual user repeats seeded ten-request sessions. A session starts with a cold JSON request. The remaining nine actions are shuffled. Unique system context IDs force cold entries and keep repeated sessions independent. The hot path uses a paraphrase of the seed. The key and tenant stay constant for each user.

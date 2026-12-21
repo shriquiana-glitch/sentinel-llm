@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     upstream_api_key: SecretStr = SecretStr("")
     otlp_endpoint: AnyHttpUrl | None = None
     trace_memory: bool = False
+    receipt_batch_size: int = Field(default=64, ge=1, le=4096)
+    receipt_flush_s: float = Field(default=0.1, gt=0, le=60)
+    receipt_queue_size: int = Field(default=4096, ge=1, le=100000)
+    hold_ttl_s: int = Field(default=900, ge=1)
+    sweep_interval_s: float = Field(default=60, gt=0, le=86400)
+    alert_webhook_url: AnyHttpUrl | None = Field(default=None, repr=False)
+    alert_webhook_secret: SecretStr = SecretStr("")
+    alert_queue_size: int = Field(default=128, ge=1, le=4096)
+    alert_timeout_s: float = Field(default=3, gt=0, le=30)
     evaluation_sample_rate: float = Field(default=0.2, ge=0, le=1)
     evaluation_queue_size: int = Field(default=128, ge=1, le=4096)
     evaluation_backend: Literal["auto", "memory"] = "auto"
@@ -122,6 +131,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_billing(self) -> Self:
+        if self.alert_webhook_url is not None:
+            url = self.alert_webhook_url
+            if url.username or url.password or url.fragment:
+                raise ValueError("Webhook URLs must omit credentials and fragments")
+            if url.scheme != "https" and url.host not in {"localhost", "127.0.0.1", "[::1]"}:
+                raise ValueError("Use HTTPS for non-loopback webhooks")
+            if len(self.alert_webhook_secret.get_secret_value()) < 32:
+                raise ValueError("Set a dedicated webhook secret of at least 32 characters")
         if self.api_keys or self.tenants:
             self.auth_required = True
         if self.auth_required and len(self.auth_secret.get_secret_value()) < 32:

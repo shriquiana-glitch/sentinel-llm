@@ -84,3 +84,15 @@ def test_license_and_distribution_metadata() -> None:
     assert project["license"] == "MIT"
     assert "LICENSE" in project["license-files"]
     assert (ROOT / "LICENSE").read_text(encoding="utf-8").startswith("MIT License\n")
+
+
+def test_concurrent_phase_comparison_matches_both_reports() -> None:
+    for phase in (9, 10):
+        path = ROOT / "docs" / f"benchmark-phase{phase}.json"
+        result = json.loads(path.read_text(encoding="utf-8"))["mixed"]
+        timing = " | ".join(f"{result['ms'][p]:.3f}" for p in ("p50", "p95", "p99"))
+        row = (
+            f"| {phase} | {result['n']:,} | {result['counts']['attack']:,} | "
+            f"{timing} | {result['rps']:.2f} RPS |"
+        )
+        assert row in README
