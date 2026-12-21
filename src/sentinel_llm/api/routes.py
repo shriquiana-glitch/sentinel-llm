@@ -1,5 +1,7 @@
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -72,6 +74,11 @@ async def open_completion(request: Request, chat: ChatRequest) -> AsyncIterator[
     # Request-scoped dependency keeps the provider response open until ASGI finishes sending.
     provider: GuardedProvider = request.app.state.provider
     user = authenticate(request)
+    # The demo can only lower this request's limit. It never edits a policy or balance.
+    if request.headers.get("x-playground-budget") == "0":
+        user = replace(
+            user, key_policy=user.key_policy.model_copy(update={"budget_usd": Decimal(0)})
+        )
     bill = Bill(request.state.request_id, user, request.app.state.ledger, request.app.state.config)
     request.state.bill = bill
     traffic: Traffic = request.app.state.traffic
@@ -108,6 +115,7 @@ async def stream_events(request: Request, stream: EventStream) -> AsyncIterator[
     except GatewayError as exc:
         # HTTP headers have already been sent. Report the failure in-band.
         request.state.error_code = exc.code
+        request.state.guardrail_rule = exc.rule
         yield f"data: {json.dumps(exc.payload())}\n\n".encode()
 
 

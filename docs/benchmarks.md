@@ -1,10 +1,27 @@
 # Sentinel-LLM performance measurements
 
-[Reproduction guide](load-testing.md) · [Primary JSON](benchmark-windows.json) · [Sensitivity run](benchmark-100ms.json)
+[Reproduction guide](load-testing.md) · [Phase 9 JSON](benchmark-phase9.json) · [Phase 7 JSON](benchmark-windows.json) · [Historical sensitivity run](benchmark-100ms.json)
 
 ![Gateway latency, throughput, simulated spend and sampled resident memory](benchmark.svg)
 
-## Environment
+## Phase 9 results
+
+The [before and after table](../README.md#before-vs-after-optimization) uses the same 15 ms upstream fixture, four tenant keys and 300 paired trials as Phase 7. The randomized comparison uses a repeated paraphrase. Its vector stays hot and each request still queries Qdrant. A separate exact repeat bypasses both components. Fifty fresh scopes isolate first-paraphrase cost. Each series includes the full HTTP exchange through body consumption.
+
+| Phase 9 workload | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| Single client, L1 exact hit | 8.831 | 12.270 | 15.824 |
+| Single client, repeated L2 hit | 9.991 | 13.978 | 17.361 |
+| Single client, first L2 hit | 43.834 | 47.868 | 50.246 |
+| Eight users, JSON hits | 65.949 | 459.132 | 736.121 |
+| Eight users, SSE hits | 74.870 | 456.928 | 634.757 |
+| Eight users, all responses | 248.031 | 600.211 | 835.497 |
+
+The mixed run completed 5,790 requests over 181.011 seconds, reaching 31.987 RPS. It included 2,895 upstream calls and 579 expected policy blocks. Modeled spend fell 44.44% relative to the same successful traffic without reuse. The benchmark fixes that fraction by design. RSS increased 3.015 MiB over the run with no active requests, queued evaluations or tracked HTTP connections after cooldown.
+
+The faster warm paths coexist with worse mixed tails (+30.020 ms at p95 and +27.610 ms at p99). First-time queries still incur inference, and concurrent writes share a SQLite writer. Profiling these waits separately under an open-loop arrival rate would help isolate saturation. Across runs the direct provider median also changed. The data cannot attribute the entire improvement to one component.
+
+## Phase 7 environment and historical results
 
 The primary run finished on 2026-12-21 at 00:53 UTC on Windows build 17763 with two logical CPUs and Python 3.12.10. Dependencies came from the project lockfile. The client and simulated provider shared a process. The gateway ran in its own process with SQLite on disk, local FastEmbed BGE Small and an in-memory Qdrant cache capped at 128 points. The gateway used strict authentication, budgets, guardrails and local telemetry. All HTTP traffic used loopback.
 

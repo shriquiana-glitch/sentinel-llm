@@ -133,6 +133,14 @@ async def compare(
                 records.append(result)
         if i >= 10:
             differences.append(times["bypass"] - times["direct"])
+        exact = await send(client, gateway, tokens, i % plan.tenants, "exact_hit", "baseline")
+        if i >= 10:
+            records.append(exact)
+    # Each first paraphrase uses a new scope, forcing a real cold embedding.
+    for i in range(min(plan.pairs, 50)):
+        context = f"cold{i}"
+        await send(client, gateway, tokens, i % plan.tenants, "miss", context)
+        records.append(await send(client, gateway, tokens, i % plan.tenants, "cold_hit", context))
     return {**summarize(records), "paired_overhead_ms": percentiles(differences)}
 
 

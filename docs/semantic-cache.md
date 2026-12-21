@@ -1,6 +1,13 @@
 # Semantic cache
 
-The gateway embeds the last user message with a local, quantized BGE Small English model and queries Qdrant by cosine similarity. The model produces 384-dimensional vectors. The default Qdrant instance lives in the gateway process and starts empty. Each worker owns a separate cache.
+The gateway checks an in-process exact cache before vector search. A miss uses the last user message to query Qdrant by cosine similarity with a local, quantized BGE Small English model. The default Qdrant instance lives in the gateway process and starts empty. Each worker owns a separate cache.
+
+## Lookup order
+
+1. Authentication, rate limits, budget preflight and request guards precede reuse. Routing resolves the primary provider and model. Eligible automatic routes can reuse a scoped plan. A fallback response never populates the primary model's cache.
+2. L1 hashes canonical JSON covering the audience, provider, model, options, conversation and exact question. Case, spaces and Unicode in code or quoted strings are significant. Only a safe, complete answer with a successful Qdrant write enters the LRU. Reading an entry updates recency without extending its TTL. An exact match returns `X-Cache-Layer: L1` and similarity 1.
+3. L2 reuses a scoped 384-dimensional vector if one is available. Otherwise the shared encoder loads and runs FastEmbed through `asyncio.to_thread` with up to two concurrent inferences. Both cold and warm L2 hits require a matching Qdrant payload and cosine threshold. A paraphrase only warms its vector, avoiding chains of approximate matches. Inspect `X-Cache-Layer: L2` and `X-Cache-Similarity`.
+4. Hits recheck budget balances and insert a receipt in one transaction. Query vectors, routing plans and L1 answers stay in process memory. A remote deletion or another worker's write does not invalidate existing L1 answers synchronously. Disable L1 or restart all workers for immediate invalidation, and clear Qdrant separately when required.
 
 ## Reproduce the TCP demonstration
 
@@ -44,6 +51,9 @@ The first three requests made one upstream call in this fixture. See the [measur
 | SENTINEL_CACHE_ENABLED | true | Enable lookups when the local model is available |
 | SENTINEL_CACHE_THRESHOLD | 0.95 | Minimum cosine similarity for reuse |
 | SENTINEL_CACHE_TTL_S | 600 | Lifetime in seconds |
+| SENTINEL_L1_MAX_ENTRIES | 512 | Per-process exact answers, capped by cache capacity. Zero disables L1. |
+| SENTINEL_L1_TTL_S | 120 | Upper bound for local reuse in seconds, capped by the cache TTL. |
+| SENTINEL_VECTOR_MEMO_ENTRIES | 512 | Per-process query vectors and automatic routing plans, each bounded separately. Zero disables both. |
 | SENTINEL_CACHE_MAX_ENTRIES | 1000 | FIFO capacity per in-memory worker |
 | SENTINEL_EMBEDDING_DIR | .models/bge-small-en-v1.5 | Directory holding the verified model |
 | SENTINEL_QDRANT_URL | unset | Optional Qdrant server URL |

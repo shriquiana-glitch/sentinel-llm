@@ -75,6 +75,21 @@ async def gateway(
         yield client
 
 
+async def test_exact_hit_skips_inference_and_paraphrase_keeps_searching_l2() -> None:
+    backend, encoder = Backend(), Vectors()
+    async with gateway(backend, encoder) as client:
+        first = await client.post(PATH, json=prompt())
+        assert first.headers["x-cache"] == "MISS"
+        repeat = await client.post(PATH, json=prompt(stream=True))
+        assert repeat.headers["x-cache-layer"] == "L1"
+        assert repeat.headers["x-cost-usd"] == "0"
+        for _ in range(2):
+            similar = await client.post(PATH, json=prompt("Paraphrase"))
+            assert similar.headers["x-cache-layer"] == "L2"
+            assert float(similar.headers["x-cache-similarity"]) < 1
+        assert encoder.inputs == ["Question", "Paraphrase"] and backend.calls == 1
+
+
 async def test_cosine_threshold_and_transport_independence() -> None:
     backend = Backend()
     async with gateway(backend, Vectors()) as client:

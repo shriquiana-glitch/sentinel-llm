@@ -4,9 +4,10 @@ import asyncio
 import json
 import socket
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -381,7 +382,11 @@ async def test_live_semantic_cache(real: bool) -> None:
             similar = chat("Which city is the capital of France?")
             cold = await client.post(path, json=original)
             assert cold.headers["x-cache"] == "MISS"
+            exact = await client.post(path, json=original)
+            assert exact.headers["x-cache-layer"] == "L1"
+            assert exact.headers["x-upstream-attempts"] == "0"
             hit = await client.post(path, json=similar)
+            assert hit.headers["x-cache-layer"] == "L2"
             assert hit.headers["x-cache"] == "HIT"
             assert float(hit.headers["x-cache-similarity"]) >= settings.cache_threshold
             assert hit.json()["choices"][0]["message"]["content"] == answer
@@ -435,6 +440,107 @@ def _finops(base: str, budget: str) -> Settings:
             "demo": Price(input_usd_per_million=Decimal(0), output_usd_per_million=Decimal(1000))
         },
     )
+
+
+async def test_live_tool_guard_and_fragmented_output() -> None:
+    backend = FastAPI()
+    calls = 0
+
+    async def fragments() -> AsyncIterator[str]:
+        for arg in ('{"url":"http://169.', '254.169.254/"}'):
+            tool = {"index": 0, "function": {"arguments": arg}}
+            frame = {"choices": [{"index": 0, "delta": {"tool_calls": [tool]}}]}
+            yield "data: " + json.dumps(frame) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    @backend.post(_PATH)
+    async def generate(request: Request) -> Response:
+        nonlocal calls
+        calls += 1
+        if (await request.json()).get("stream"):
+            return StreamingResponse(fragments(), media_type="text/event-stream")
+        msg = {"function_call": {"name": "read", "arguments": json.dumps({"path": "../secret"})}}
+        return JSONResponse({"choices": [{"message": msg}]})
+
+    async with serve(backend) as base:
+        cfg = Settings(upstream_base_url=AnyHttpUrl(f"{base}/v1"), cache_enabled=False)
+        async with (
+            serve(create_app(cfg)) as url,
+            httpx.AsyncClient(base_url=url, trust_env=False) as client,
+        ):
+            fn = {"name": "run", "arguments": json.dumps({"cmd": "rm -rf /"})}
+            msg = {"role": "assistant", "tool_calls": [{"id": "call", "function": fn}]}
+            denied = await client.post(_PATH, json={"model": "demo", "messages": [msg]})
+            assert denied.status_code == 403 and calls == 0
+            assert denied.json()["error"]["code"] == "unsafe_tool_call"
+            result = await client.post(_PATH, json=_body("read report", "demo"))
+            assert result.status_code == 403 and "secret" not in result.text
+            stream = await client.post(_PATH, json=_body("read report", "demo", True))
+            assert stream.status_code == 200 and "unsafe_tool_call" in stream.text
+            assert all(s not in stream.text for s in ("169.", "tool_calls", "[DONE]"))
+            assert calls == 2
+            metrics = await client.get("/metrics")
+            assert "sentinel_security_blocks_total 3.0" in metrics.text
+
+
+async def test_live_playground_isolation_and_request_budget() -> None:
+    backend = FastAPI()
+    calls = 0
+
+    @backend.post(_PATH)
+    async def generate(request: Request) -> Response:
+        nonlocal calls
+        calls += 1
+        assert "x-playground-id" not in request.headers
+        return JSONResponse(
+            {
+                "choices": [
+                    {"message": {"role": "assistant", "content": "Safe"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+            }
+        )
+
+    async with AsyncExitStack() as stack:
+        base = await stack.enter_async_context(serve(backend))
+        database = Path(stack.enter_context(TemporaryDirectory())) / "gateway.db"
+        cfg = _finops(base, "10")
+        cfg.database_url = SecretStr("sqlite+aiosqlite:///" + database.as_posix())
+        cfg.cache_enabled = True
+        app = create_app(cfg, encoder=TestEmbeddings())
+        async with serve(app) as url, httpx.AsyncClient(base_url=url, trust_env=False) as client:
+            page = await client.get("/ui")
+            assert "Gateway Playground" in page.text and "__NONCE__" not in page.text
+            assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+            assert "unsafe-inline" not in page.headers["content-security-policy"]
+            assert (await client.get("/ui")).text != page.text
+            headers = {"Authorization": "Bearer test-alpha", "X-Playground-ID": "a" * 32}
+            preview = {"text": "email jane@example.org"}
+            assert (await client.post("/ui/preview", json=preview)).status_code == 401
+            masked = await client.post("/ui/preview", json=preview, headers=headers)
+            assert "REDACTED" in masked.text and "jane@" not in masked.text
+            body = _body("What is the capital of France?", "demo")
+            denied = await client.post(
+                _PATH, json=body, headers={**headers, "X-Playground-Budget": "0"}
+            )
+            assert denied.status_code == 402 and calls == 0
+            assert (await client.post(_PATH, json=body, headers=headers)).status_code == 200
+            hit = await client.post(_PATH, json=body, headers=headers)
+            assert hit.headers["x-cache-layer"] == "L1" and calls == 1
+            receipt = await client.get(hit.headers["x-usage-receipt"], headers=headers)
+            assert receipt.headers["x-cost-usd"] == "0"
+            path = "/ui/log/" + hit.headers["x-request-id"]
+            record = await client.get(path, headers=headers)
+            assert record.json()["trace_id"] == hit.headers["x-trace-id"]
+            assert record.json()["cache_layer"] == "L1"
+            assert not any(value in record.text for value in ("alpha", "tenant", "France"))
+            for changed in ({"X-Playground-ID": "b" * 32}, {"Authorization": "Bearer test-beta"}):
+                assert (await client.get(path, headers={**headers, **changed})).status_code == 404
+            # An independent SQL writer exhausts the tenant after this worker's last publish.
+            async with app.state.ledger.engine.begin() as conn:
+                await conn.execute(text("UPDATE sentinel_accounts SET spent=1000000000000000"))
+            blocked = await client.post(_PATH, json=body, headers=headers)
+            assert blocked.status_code == 402 and calls == 1
 
 
 async def test_live_finops_concurrent_tenant_budget() -> None:

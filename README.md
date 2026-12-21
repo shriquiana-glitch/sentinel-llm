@@ -11,7 +11,7 @@
 
 Sentinel-LLM gives applications a single OpenAI-compatible `POST /v1/chat/completions` endpoint for JSON and streaming responses. It centralizes decisions that otherwise drift across services. Which model should answer? What data can leave the process? Can this tenant afford the request? What happens if a provider fails mid-stream?
 
-The gateway runs locally with Ollama, SQLite and an embedded vector index. Teams can add independent provider endpoints, shared state and background evaluation as they scale. The [benchmark](docs/benchmarks.md) shows why those choices matter. A semantic hit was slower than bypassing the cache with a 15 ms simulated provider delay and **54.0% faster** at 100 ms.
+The gateway runs locally with Ollama, SQLite and an embedded vector index. Teams can add independent provider endpoints, shared state and background evaluation as they scale. In the [paired TCP benchmark](#benchmarks), median response time reached **8.831 ms for exact hits** and **9.991 ms for repeated semantic hits**. A first paraphrase still took 43.834 ms with local CPU inference.
 
 [Quickstart](#quickstart) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Engineering decisions](#engineering-decisions) · [Documentation](#documentation)
 
@@ -19,9 +19,9 @@ The gateway runs locally with Ollama, SQLite and an embedded vector index. Teams
 
 | Pillar | Behavior |
 | --- | --- |
-| Identity and safety | Tenant-scoped Bearer keys verified with HMAC-SHA256, concurrent injection detection and PII masking, and output filtering across SSE boundaries. |
+| Identity and safety | Tenant-scoped Bearer keys verified with HMAC-SHA256, injection detection, PII masking and bidirectional tool-call checks across JSON and SSE. |
 | Semantic routing | Explicit models, ordered aliases or `auto`. Complexity rules and local FastEmbed similarity select the configured tier. |
-| Semantic reuse | Qdrant cosine search partitions answers by caller, provider, model, conversation and generation settings. Hits support JSON and SSE replay. |
+| Semantic reuse | A bounded L1 exact cache and L2 Qdrant cosine search partition answers by caller, provider, model, conversation and generation settings. Hits support JSON and SSE replay. |
 | Traffic and recovery | Token buckets, per-provider circuit breakers, optional jittered retries and ordered fallback before the response starts. |
 | FinOps | Atomic key and tenant reservations, fixed-point pricing, usage receipts and soft-limit alerts. SQL holds the authoritative balance. |
 | Observability and evaluation | OpenTelemetry traces, Prometheus metrics, JSON request logs and sampled quality scoring with drift alerts. |
@@ -97,6 +97,20 @@ print(response.headers["x-cache"], response.headers.get("x-cache-similarity"))
 
 A hit requires a cacheable first answer and sufficient cosine similarity. A hit returns `X-Upstream-Attempts: 0` and zero inference cost. For a deterministic demonstration without Ollama, run `uv run --locked pytest -q tests/test_live.py -k semantic_cache`.
 
+## Live playground
+
+After the local quickstart, open [http://127.0.0.1:8000/ui](http://127.0.0.1:8000/ui). FastAPI serves the page and its assets directly. Set the model and optional gateway key under **Connection settings**. Use a trusted origin over HTTPS outside loopback. The browser keeps the key in the password field only.
+
+| One-click preset | What to inspect |
+| --- | --- |
+| Normal Request | A live completion, route, cost, trace ID and the request's structured event. Enable **Stream SSE** for live text. |
+| Prompt Injection Attack (403) | A policy denial before provider dispatch. |
+| PII Masking Demo | The preview replaces sensitive fields with redaction labels. Only the gateway sees the original user input before masking. |
+| Semantic Cache Hit Test | Three requests in a fresh context. Expect MISS → HIT L1 → HIT L2 with local weights, the default threshold and a cacheable answer. |
+| Budget Exhaustion (402) | A request-local zero ceiling exercises actual budget admission without changing stored limits. |
+
+Presets use the configured upstream and can incur charges. Missing headers display as a dash. Live stream costs appear after settlement in the request event. Browser logs are scoped by a random per-request value and the caller's identity, expire on the server after 60 seconds and stay local to one worker. Use one worker or sticky routing for this view.
+
 ## Architecture
 
 ```mermaid
@@ -104,17 +118,20 @@ flowchart TD
     A["Client · JSON or SSE"] --> B["FastAPI · trace context and Bearer identity"]
     B --> C["Rate limit · token bucket"]
     C --> D["Check key and tenant balances"]
-    D --> E["Parallel guardrails · mask PII and detect injection"]
+    D --> E["Validate tool arguments · mask PII · detect injection"]
     E --> F["Semantic router · rules and FastEmbed"]
-    F --> G{"Scoped Qdrant lookup"}
+    F --> Y{"Scoped L1 exact hash · TTL and LRU"}
+    Y -->|Hit| H
+    Y -->|Miss| G{"L2 Qdrant · memoized vector or off-thread FastEmbed"}
+    Y -->|Ineligible| I
     G -->|Hit| H["Zero-cost receipt and cached replay"]
     G -->|Miss or bypass| I["Circuit breaker and target selection"]
     I --> J["Reserve both budgets at target price"]
     J --> K["Pooled HTTPX · Ollama or compatible API"]
     K -->|Eligible failure before commit| L["Release hold and retry or fall back"]
     L --> I
-    K -->|JSON or SSE| M["Meter usage and protect output"]
-    M -->|Safe eligible answer| N["Write scoped cache entry"]
+    K -->|JSON or SSE| M["Meter usage · inspect tool calls · protect output"]
+    M -->|Safe eligible answer| N["Write Qdrant then L1"]
     M --> O["Settle actual or estimated charge"]
     H --> P["Client response completes"]
     O --> P
@@ -136,6 +153,8 @@ flowchart TD
 
 **Streaming.** The gateway waits for the first upstream data event before committing the response. It forwards protected deltas during generation and settles before forwarding the successful terminal event. A failure after commitment ends the stream with an in-band error. The client never receives a second model's continuation.
 
+**Agent safety.** The gateway checks tool arguments on both HTTP hops, including parallel fragments and legacy function calls. From the first tool delta it withholds frames until validation. Unsafe actions produce `unsafe_tool_call` with HTTP 403 or an in-band SSE error after headers. The [tool executor](docs/security.md) still needs its own destination, filesystem and command policy.
+
 **Accounting.** JSON responses expose `X-Cost-USD` and `X-Usage-Source`. Live SSE starts with pending usage and `X-Cost-Reserved-USD`. In strict mode, fetch the path in `X-Usage-Receipt` with the same key to obtain the final charge. Provider usage takes priority over labeled estimates. The default local model prices are zero.
 
 **Operations.** `GET /metrics` exposes per-process Prometheus data. Keep this unauthenticated endpoint on a monitoring network. A W3C `traceparent` follows the request to the provider and sampled judge. By default the worker scores 20% of eligible exchanges using a local heuristic. A configured judge receives selected text and may incur separate costs. SQL stores evaluation scores and identifiers without conversation text.
@@ -143,6 +162,29 @@ flowchart TD
 ## Benchmarks
 
 The load generator used real HTTP connections, FastEmbed, local Qdrant and on-disk SQLite on Windows with two logical CPUs and Python 3.12.10. The upstream was a controlled HTTP fixture. Each trial randomized the order of a direct call, a gateway bypass and a semantic hit. **Paired overhead** measures bypass minus direct latency within each trial.
+
+### Before vs. after optimization
+
+Each cell reports **p50 / p95 / p99** in milliseconds for a 15 ms simulated provider delay. The [Phase 9 run](docs/benchmark-phase9.json) kept the randomized triplet and added a separate exact replay per trial. The cold probe uses a new scope for each first paraphrase. The model itself was already loaded.
+
+| TCP path | Phase 7 | Phase 9 |
+| --- | ---: | ---: |
+| Direct | 18.828 / 35.314 / 37.457 | 21.766 / 25.056 / 27.163 |
+| Gateway bypass | 52.401 / 187.451 / 398.452 | 47.445 / 63.872 / 87.072 |
+| Paired overhead | 34.670 / 167.212 / 375.749 | 25.276 / 40.250 / 65.439 |
+| Repeated paraphrase · L2 | 65.305 / 181.067 / 386.463 | 9.991 / 13.978 / 17.361 |
+| Exact repeat · L1 | Unmeasured | 8.831 / 12.270 / 15.824 |
+| First paraphrase · L2, 50 probes | Unmeasured | 43.834 / 47.868 / 50.246 |
+
+The median repeated paraphrase improved **84.7%** across runs. L1 skips vector search. Warm L2 reuses the query vector and still checks cosine similarity in Qdrant. Single-digit medians apply only to warm single-client requests. These historical comparisons include differences in host load, HTTP parsing and SQL work. The baseline lacked an exact-hit series.
+
+![Phase 9 paired TCP latency, throughput, modeled spend and gateway RSS](docs/benchmark.png)
+
+With **8 concurrent users and 4 tenants**, the gateway handled **5,790 requests in 181.011 s (31.99 RPS)**, including 579 expected 403s. Mixed p50 improved from 447.580 to 248.031 ms. Tail latency regressed from 570.191 to 600.211 ms at p95 and from 807.887 to 835.497 ms at p99. The JSON hit median under load was 65.949 ms. Throughput and single-client latency improved, while contention remains a target for profiling.
+
+The workload avoided 2,316 provider calls, reducing modeled token spend from USD 1.219374 to USD 0.677430 (**44.44%**). The mix fixes the reuse rate. Gateway RSS went from 292.395 to 295.410 MiB. After cooldown the harness recorded zero active HTTP tasks, queued evaluations and open HTTP connections. A three-minute run cannot rule out slow leaks.
+
+### Historical Phase 7 measurements
 
 | Simulated delay | Single-client JSON path | p50 ms | p95 ms | p99 ms |
 | --- | --- | ---: | ---: | ---: |
@@ -156,8 +198,6 @@ The load generator used real HTTP connections, FastEmbed, local Qdrant and on-di
 | | **Paired overhead** | **30.757** | **66.940** | **134.952** |
 
 Compared with bypass, the median hit was **24.6% slower at 15 ms** and **54.0% faster at 100 ms**. The value of semantic reuse depends on the relative cost of vector search and upstream generation.
-
-![Measured throughput, paired JSON latencies and gateway memory during the 15 ms run](docs/benchmark.png)
 
 | Sustained run with 8 users and 4 tenants | Result |
 | --- | --- |

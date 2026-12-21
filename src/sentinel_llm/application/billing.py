@@ -35,10 +35,8 @@ class Bill:
         self._settled = False
 
     async def check(self) -> None:
-        # Reject an exhausted account before embedding or cache lookup. The transaction
-        # in reserve still checks both limits under concurrent requests.
         if self.user.limited:
-            self.balance = await self.ledger.snapshot(self.user)
+            self.balance = await self.ledger.preflight(self.user)
             if self.balance.remaining == 0:
                 raise GatewayError(402, "budget_exceeded", "Insufficient API key or tenant budget.")
 
@@ -74,10 +72,21 @@ class Bill:
 
     async def cached(self, target: Target) -> None:
         self._price = self._price_for(target)
-        await self._reserve(target, 0)
-        self.usage = Usage(0, 0, "cache")
-        self.cost = 0
-        await self._settle()
+        self.cohort = digest([target.provider, target.model])
+        with stage("finops_settlement") as span:
+            self.balance = await self.ledger.cached(
+                self.user,
+                self.request_id,
+                target.provider,
+                target.model if self._price is not None else "unpriced",
+            )
+            if self.balance.remaining == 0:
+                raise GatewayError(402, "budget_exceeded", "Insufficient API key or tenant budget.")
+            self.usage = Usage(0, 0, "cache")
+            self.cost = 0
+            self._settled = True
+            span.set_attribute("sentinel.usage_source", "cache")
+            span.set_attribute("sentinel.cost_usd", "0")
 
     def _price_for(self, target: Target) -> Price | None:
         prices = self.config.prices

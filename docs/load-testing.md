@@ -23,7 +23,9 @@ For a functional check, use `--seconds 3 --pairs 4`. Small samples cannot suppor
 
 ## Paired comparison
 
-The driver seeds each tenant with “What is the capital of France?” and validates a hit for “Which city is the capital of France?”. It discards ten warm-up triplets, then shuffles the order of three sequential JSON calls in every trial.
+The driver seeds each tenant with “What is the capital of France?” and validates a hit for “Which city is the capital of France?”. It discards ten warm-up trials, then shuffles the order of three sequential JSON calls in every trial.
+
+Phase 9 adds a timed exact replay after each triplet and up to 50 separate first-paraphrase probes in fresh scopes. The driver asserts the expected layer on every hit. The repeated paraphrase reuses its vector, while the first paraphrase computes an embedding. The comparison uses Uvicorn's native httptools parser. HTTP trace context and metrics remain active. Internal stage spans are recorded when an exporter is configured. Reproduce the [Phase 9 report](benchmark-phase9.json) with `uv run --locked python -m benchmarks.run --pairs 300 --seconds 180 --out phase9-local.json`.
 
 | Path | Request |
 | --- | --- |

@@ -1,9 +1,11 @@
 """Transactional budget holds, idempotent settlement and versioned Redis snapshots."""
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from threading import Lock
 from time import monotonic, time, time_ns
 from typing import cast
 
@@ -82,12 +84,54 @@ def summarize(user: Principal, accounts: list[Balance], charge: int = 0) -> Snap
     return Snapshot(min(available, default=None), warning, tuple(accounts))
 
 
+_READ = (
+    "SELECT account, spent, held, revision FROM sentinel_accounts WHERE account IN (:tenant, :key)"
+)
+_HIT = """INSERT INTO sentinel_usage
+    (request_id,tenant,key_id,provider,model,created,reserved,cost,
+     prompt_tokens,completion_tokens,source)
+    VALUES(:rid,:tenant,:key,:provider,:model,:created,0,0,0,0,'cache')"""
+
+
+class _FileReceipts:
+    """Run short SQLite transactions in one worker hop on the same durable file."""
+
+    def __init__(self, path: str) -> None:
+        self.connection = sqlite3.connect(path, check_same_thread=False)
+        # This connection only writes zero-cost receipts. A power loss can drop
+        # recent hits. Holds and charges keep FULL synchronization on the engine.
+        if self.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            self.connection.execute("PRAGMA synchronous=NORMAL")
+        # to_thread can outlive a cancelled waiter. Serialize in the worker itself.
+        self.lock = Lock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.connection.close()
+
+    def read(self, user: Principal, receipt: dict[str, str | int] | None = None) -> Snapshot:
+        names = [name for name, _ in user.accounts]
+        try:
+            with self.lock, self.connection as db:
+                if receipt is not None:
+                    db.execute("BEGIN IMMEDIATE")
+                rows = db.execute(_READ, {"tenant": names[0], "key": names[1]})
+                values = {row[0]: Balance(*row) for row in rows}
+                current = summarize(user, [values.get(n, Balance(n, 0, 0, 0)) for n in names])
+                if receipt is not None and current.remaining != 0:
+                    db.execute(_HIT, receipt)
+                return current
+        except sqlite3.Error as exc:
+            raise GatewayError(503, "ledger_unavailable", "Accounting is unavailable.") from exc
+
+
 class Ledger:
     def __init__(self, engine: AsyncEngine, redis: Redis | None) -> None:
         self.engine = engine
         self.redis = redis
         self._sqlite = engine.dialect.name == "sqlite"
         self._lock = asyncio.Lock()
+        self.file_receipts: _FileReceipts | None = None
         self._retry_at = 0.0
         self.counters: dict[str, Balance] = {}
 
@@ -107,6 +151,9 @@ class Ledger:
 
     async def initialize(self) -> None:
         async with self._transaction() as conn:
+            if self._sqlite:
+                # Keep SQLite's durable synchronization, avoid journal churn per receipt.
+                await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             await conn.execute(text(_ACCOUNTS))
             await conn.execute(text(_RECEIPTS))
             await conn.execute(text(_EVALUATIONS))
@@ -162,23 +209,57 @@ class Ledger:
             )
             return drop if drop >= threshold else None
 
+    async def preflight(self, user: Principal) -> Snapshot:
+        # A positive local hint saves a read on SQLite. Never use it to authorize
+        # delivery or inference. Both paths check funds inside a SQL transaction.
+        if self.file_receipts:
+            names = [name for name, _ in user.accounts]
+            if all(name in self.counters for name in names):
+                current = summarize(user, [self.counters[name] for name in names])
+                if current.remaining:
+                    return current
+        return await self.snapshot(user)
+
     async def snapshot(self, user: Principal) -> Snapshot:
-        tenant, key = (name for name, _ in user.accounts)
+        if self.file_receipts:
+            return await asyncio.to_thread(self.file_receipts.read, user)
         async with self._transaction() as conn:
-            result = await conn.execute(
-                text(
-                    "SELECT account, spent, held, revision FROM sentinel_accounts "
-                    "WHERE account IN (:tenant, :key)"
-                ),
-                {"tenant": tenant, "key": key},
-            )
-            current = {
-                row.account: Balance(row.account, row.spent, row.held, row.revision)
-                for row in result
-            }
+            return await self._balances(conn, user)
+
+    async def _balances(self, conn: AsyncConnection, user: Principal) -> Snapshot:
+        tenant, key = (name for name, _ in user.accounts)
+        result = await conn.execute(
+            text(_READ),
+            {"tenant": tenant, "key": key},
+        )
+        current = {
+            row.account: Balance(row.account, row.spent, row.held, row.revision) for row in result
+        }
         return summarize(
             user, [current.get(name, Balance(name, 0, 0, 0)) for name in (tenant, key)]
         )
+
+    async def cached(self, user: Principal, request_id: str, provider: str, model: str) -> Snapshot:
+        """Serialize admission with paid requests without mutating zero-value balances."""
+        receipt: dict[str, str | int] = {
+            "rid": request_id,
+            "tenant": user.tenant,
+            "key": user.key_id,
+            "provider": provider,
+            "model": model,
+            "created": int(time()),
+        }
+        if self.file_receipts:
+            return await asyncio.to_thread(self.file_receipts.read, user, receipt)
+        async with self._transaction() as conn:
+            if self._sqlite:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                current = await self._balances(conn, user)
+            else:
+                current = summarize(user, await self._accounts(conn, user))
+            if current.remaining != 0:
+                await conn.execute(text(_HIT), receipt)
+            return current
 
     async def _publish(self, snapshot: Snapshot) -> None:
         keys: list[str] = []
@@ -320,10 +401,22 @@ class Ledger:
 
 @asynccontextmanager
 async def open_ledger(url: str, redis: Redis | None) -> AsyncIterator[Ledger]:
-    engine = create_async_engine(url, hide_parameters=True, pool_pre_ping=True)
+    engine = create_async_engine(
+        url, hide_parameters=True, pool_pre_ping=url.startswith("postgresql")
+    )
+    ledger = Ledger(engine, redis)
     try:
-        ledger = Ledger(engine, redis)
         await ledger.initialize()
+        filename = engine.url.database
+        if (
+            engine.dialect.name == "sqlite"
+            and filename
+            and filename != ":memory:"
+            and not engine.url.query
+        ):
+            ledger.file_receipts = await asyncio.to_thread(_FileReceipts, filename)
         yield ledger
     finally:
+        if ledger.file_receipts:
+            await asyncio.to_thread(ledger.file_receipts.close)
         await engine.dispose()

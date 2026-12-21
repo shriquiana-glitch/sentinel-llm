@@ -8,6 +8,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from sentinel_llm.api.playground import run_key
 from sentinel_llm.domain.evaluation import Sample
 from sentinel_llm.domain.finops import SCALE
 from sentinel_llm.infrastructure.telemetry import Observation, Telemetry, current, outbound
@@ -104,7 +105,7 @@ class RequestLog:
                 metrics.latency.observe(elapsed)
                 if info := state.get("cache"):
                     metrics.observe_cache(info.status)
-                if error == "prompt_injection":
+                if error in {"prompt_injection", "unsafe_tool_call"}:
                     metrics.blocks.inc()
                 if trace and trace.fallback:
                     metrics.fallbacks.inc()
@@ -129,8 +130,7 @@ class RequestLog:
                         answer="".join(observation.answer),
                     )
                     scope["app"].state.evaluations.submit(sample)
-            structlog.get_logger().info(
-                "http_request",
+            fields: dict[str, object] = dict(
                 request_id=request_id,
                 trace_id=trace_id,
                 ttft_ms=round(observation.ttft * 1000, 2) if observation.ttft is not None else None,
@@ -154,6 +154,13 @@ class RequestLog:
                 error_code=scope.get("state", {}).get("error_code"),
                 guardrail_rule=scope.get("state", {}).get("guardrail_rule"),
                 cache=getattr(scope.get("state", {}).get("cache"), "status", None),
+                cache_layer=getattr(state.get("cache"), "layer", None),
                 similarity=getattr(scope.get("state", {}).get("cache"), "similarity", None),
                 duration_ms=round(elapsed * 1000, 2),
             )
+            structlog.get_logger().info("http_request", **fields)
+            if chat and bill and (token := Headers(scope=scope).get("x-playground-id")):
+                key = run_key(token, request_id, bill.user.tenant, bill.user.key_id)
+                if key:
+                    public = {k: v for k, v in fields.items() if k not in {"tenant", "key_id"}}
+                    scope["app"].state.ui_events.put(key, {"event": "http_request", **public}, 60)

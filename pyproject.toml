@@ -12,6 +12,7 @@ dependencies = [
     "asyncpg>=0.30,<1",
     "fastapi>=0.119,<1",
     "fastembed>=0.7,<1",
+    "httptools>=0.6.4,<1",
     "httpx>=0.28.1,<1",
     "opentelemetry-exporter-otlp-proto-http>=1.34,<2",
     "opentelemetry-sdk>=1.34,<2",

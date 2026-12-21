@@ -1,0 +1,280 @@
+{
+  "finished_utc": "2026-12-21T17:07:11.568408+00:00",
+  "plan": {
+    "pairs": 300,
+    "users": 8,
+    "tenants": 4,
+    "seconds": 180,
+    "delay_ms": 15,
+    "seed": 2026
+  },
+  "python": "3.12.10",
+  "platform": "Windows-10-10.0.17763-SP0",
+  "logical_cpus": 2,
+  "cache_capacity": 128,
+  "comparison": {
+    "bypass": {
+      "n": 300,
+      "ms": {
+        "p50": 47.445,
+        "p95": 63.872,
+        "p99": 87.072
+      }
+    },
+    "cold_hit": {
+      "n": 50,
+      "ms": {
+        "p50": 43.834,
+        "p95": 47.868,
+        "p99": 50.246
+      }
+    },
+    "direct": {
+      "n": 300,
+      "ms": {
+        "p50": 21.766,
+        "p95": 25.056,
+        "p99": 27.163
+      }
+    },
+    "exact_hit": {
+      "n": 300,
+      "ms": {
+        "p50": 8.831,
+        "p95": 12.27,
+        "p99": 15.824
+      }
+    },
+    "hit": {
+      "n": 300,
+      "ms": {
+        "p50": 9.991,
+        "p95": 13.978,
+        "p99": 17.361
+      }
+    },
+    "paired_overhead_ms": {
+      "p50": 25.276,
+      "p95": 40.25,
+      "p99": 65.439
+    }
+  },
+  "warmup_seconds": 15,
+  "mixed": {
+    "n": 5790,
+    "seconds": 181.011,
+    "rps": 31.987,
+    "ms": {
+      "p50": 248.031,
+      "p95": 600.211,
+      "p99": 835.497
+    },
+    "scenarios": {
+      "attack": {
+        "n": 579,
+        "ms": {
+          "p50": 9.36,
+          "p95": 56.496,
+          "p99": 179.642
+        }
+      },
+      "bypass": {
+        "n": 579,
+        "ms": {
+          "p50": 276.681,
+          "p95": 460.366,
+          "p99": 635.328
+        }
+      },
+      "hit": {
+        "n": 1737,
+        "ms": {
+          "p50": 65.949,
+          "p95": 459.132,
+          "p99": 736.121
+        }
+      },
+      "miss": {
+        "n": 1158,
+        "ms": {
+          "p50": 391.081,
+          "p95": 714.552,
+          "p99": 933.356
+        }
+      },
+      "sse_hit": {
+        "n": 579,
+        "ms": {
+          "p50": 74.87,
+          "p95": 456.928,
+          "p99": 634.757
+        },
+        "ttft_ms": {
+          "p50": 70.814,
+          "p95": 454.901,
+          "p99": 627.91
+        }
+      },
+      "sse_miss": {
+        "n": 1158,
+        "ms": {
+          "p50": 389.227,
+          "p95": 703.479,
+          "p99": 878.426
+        },
+        "ttft_ms": {
+          "p50": 249.911,
+          "p95": 569.925,
+          "p99": 808.899
+        }
+      }
+    },
+    "counts": {
+      "miss": 1158,
+      "hit": 1737,
+      "bypass": 579,
+      "attack": 579,
+      "sse_miss": 1158,
+      "sse_hit": 579
+    },
+    "per_tenant": {
+      "0": 1470,
+      "1": 1460,
+      "3": 1420,
+      "2": 1440
+    },
+    "provider_calls": 2895,
+    "hit_rate": 0.5,
+    "usd": "0.67743",
+    "no_cache_usd": "1.219374",
+    "saved_usd": "0.541944",
+    "saved_fraction": 0.4444444444444444
+  },
+  "resources": {
+    "baseline": {
+      "rss_mib": 292.395,
+      "inbound": 8,
+      "active": 0,
+      "eval_queue": 0,
+      "upstream": 1
+    },
+    "samples": [
+      {
+        "rss_mib": 294.926,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 1,
+        "upstream": 1,
+        "seconds": 14.99,
+        "completed": 502
+      },
+      {
+        "rss_mib": 294.992,
+        "inbound": 8,
+        "active": 7,
+        "eval_queue": 0,
+        "upstream": 2,
+        "seconds": 30.0,
+        "completed": 1018
+      },
+      {
+        "rss_mib": 295.09,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 1,
+        "seconds": 44.99,
+        "completed": 1469
+      },
+      {
+        "rss_mib": 295.098,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 1,
+        "seconds": 60.01,
+        "completed": 1926
+      },
+      {
+        "rss_mib": 295.066,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 1,
+        "seconds": 74.99,
+        "completed": 2425
+      },
+      {
+        "rss_mib": 295.383,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 3,
+        "upstream": 2,
+        "seconds": 90.0,
+        "completed": 2881
+      },
+      {
+        "rss_mib": 295.391,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 2,
+        "seconds": 104.98,
+        "completed": 3365
+      },
+      {
+        "rss_mib": 295.395,
+        "inbound": 8,
+        "active": 7,
+        "eval_queue": 1,
+        "upstream": 1,
+        "seconds": 120.0,
+        "completed": 3791
+      },
+      {
+        "rss_mib": 295.395,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 2,
+        "seconds": 134.98,
+        "completed": 4256
+      },
+      {
+        "rss_mib": 295.402,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 4,
+        "upstream": 2,
+        "seconds": 149.98,
+        "completed": 4772
+      },
+      {
+        "rss_mib": 295.41,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 0,
+        "upstream": 1,
+        "seconds": 165.01,
+        "completed": 5265
+      },
+      {
+        "rss_mib": 295.41,
+        "inbound": 8,
+        "active": 8,
+        "eval_queue": 7,
+        "upstream": 2,
+        "seconds": 179.98,
+        "completed": 5743
+      }
+    ],
+    "idle": {
+      "rss_mib": 295.41,
+      "inbound": 0,
+      "active": 0,
+      "eval_queue": 0,
+      "upstream": 0
+    },
+    "residual_mib": 3.015
+  }
+}

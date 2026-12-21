@@ -1,6 +1,18 @@
 # Chat security controls
 
-The gateway runs two local checks concurrently before opening an upstream request. One normalizes Unicode and evaluates English and Spanish instruction patterns. The other replaces recognized entities with opaque markers. The provider receives only the transformed payload after both checks succeed. No third-party classifier receives the original prompt.
+The gateway checks English and Spanish instruction patterns and masks recognized entities before dispatch. Small, bounded text-only payloads run inline. Larger requests use concurrent worker threads. No third-party classifier receives the original prompt.
+
+## Agent tool calls
+
+Both requests and responses pass through the same policy for OpenAI `tool_calls[].function` and legacy `function_call`. It inspects nested JSON keys and values, rejects duplicate argument keys and checks normalized URL destinations, parent path segments and destructive command patterns. Arguments must be JSON objects when supplied. The encoded argument limit is 64 KiB. Numeric values of 7–19 digits are conservatively redacted, including some business IDs. Treat blocked calls as denied actions.
+
+For parallel SSE calls the gateway groups fragments by choice and tool index. From the first tool frame it holds up to 2,048 events within the 1 MiB stream limit. Validation at `[DONE]` precedes release of all held frames. An unsafe action produces HTTP 403 before commitment or a terminal in-band `unsafe_tool_call` error after commitment. Discard unfinished actions on any error or truncated stream. Provider inference already consumed can still be billable.
+
+The gateway never executes tools. These lexical checks cannot validate DNS resolution, redirects, symlinks or arbitrary shell languages. Enforce destination allowlists and revalidate resolved addresses in the [network executor](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html). Constrain filesystem roots, use typed operations and [avoid invoking a shell](https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html).
+
+## Playground boundaries
+
+`/ui` serves a nonce-protected HTML page. Preview and log endpoints use the gateway authentication policy. Each log lookup requires the original request ID, caller identity and a random `X-Playground-ID`. Only request metadata is available, with an in-process limit of 256 events for 60 seconds. `X-Playground-Budget: 0` can only lower the current key's limit to zero for that request. Use synthetic data and restrict access to trusted users.
 
 ## Response policy
 

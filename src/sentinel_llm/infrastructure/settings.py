@@ -97,6 +97,9 @@ class Settings(BaseSettings):
     backoff_s: float = Field(default=0.1, ge=0, le=10)
     restore_pii: bool = False
     cache_enabled: bool = True
+    l1_max_entries: int = Field(default=512, ge=0, le=100000)
+    l1_ttl_s: int = Field(default=120, ge=1, le=86400)
+    vector_memo_entries: int = Field(default=512, ge=0, le=100000)
     embedding_dir: Path = Path(".models/bge-small-en-v1.5")
     cache_threshold: float = Field(default=0.95, gt=0, le=1)
     cache_ttl_s: int = Field(default=600, gt=0)

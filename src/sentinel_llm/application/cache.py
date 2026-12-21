@@ -3,7 +3,8 @@
 import hashlib
 import json
 import time
-from collections.abc import AsyncIterator
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
@@ -18,15 +19,45 @@ _MAX_ANSWER = 65536
 _USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
+class ExpiringLRU[T]:
+    """Event-loop confined. Reads affect eviction order but never extend expiry."""
+
+    def __init__(self, capacity: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self.capacity = capacity
+        self.clock = clock
+        self.items: OrderedDict[str, tuple[float, T]] = OrderedDict()
+
+    def get(self, key: str) -> T | None:
+        entry = self.items.get(key)
+        if entry is None:
+            return None
+        expires, value = entry
+        if self.clock() >= expires:
+            del self.items[key]
+            return None
+        self.items.move_to_end(key)
+        return value
+
+    def put(self, key: str, value: T, ttl: float) -> None:
+        if self.capacity and ttl > 0:
+            self.items[key] = (self.clock() + ttl, value)
+            self.items.move_to_end(key)
+            if len(self.items) > self.capacity:
+                self.items.popitem(last=False)
+
+
 @dataclass(slots=True)
 class CacheInfo:
     audience: str
     no_store: bool = False
     status: str = "BYPASS"
     similarity: float | None = None
+    layer: str | None = None
 
     def headers(self) -> dict[str, str]:
         headers = {"X-Cache": self.status, "Cache-Control": "no-store"}
+        if self.layer and self.status == "HIT":
+            headers["X-Cache-Layer"] = self.layer
         if self.similarity is not None:
             headers["X-Cache-Similarity"] = f"{self.similarity:.6f}"
         return headers
@@ -38,6 +69,8 @@ class Lookup:
     vector: list[float]
     score: float | None
     answer: str | None
+    key: str = ""
+    layer: str = "L2"
 
 
 class SemanticCache(Protocol):
@@ -118,6 +151,7 @@ async def find(
     if result.answer is not None and not safe_answer(result.answer):
         return None
     info.status = "HIT" if result.answer is not None else "MISS"
+    info.layer = result.layer if result.answer is not None else None
     return result
 
 

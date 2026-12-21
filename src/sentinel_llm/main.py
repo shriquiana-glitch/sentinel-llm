@@ -7,9 +7,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from sentinel_llm.api.logging import RequestLog, configure_logging
+from sentinel_llm.api.playground import router as playground_router
 from sentinel_llm.api.routes import router
 from sentinel_llm.application.auth import Authenticator
-from sentinel_llm.application.cache import digest
+from sentinel_llm.application.cache import ExpiringLRU, digest
 from sentinel_llm.application.chat import GatewayError
 from sentinel_llm.application.dispatch import Dispatcher, Endpoint
 from sentinel_llm.application.evaluation import open_evaluations
@@ -39,6 +40,7 @@ def create_app(
         async with AsyncExitStack() as stack:
             telemetry = await stack.enter_async_context(open_telemetry(config))
             application.state.telemetry = telemetry
+            application.state.ui_events = ExpiringLRU[dict[str, object]](256)
             control = traffic or await stack.enter_async_context(open_traffic(config))
             application.state.traffic = control
             application.state.auth = Authenticator(config)
@@ -82,13 +84,19 @@ def create_app(
                 endpoints, control, config.max_retries, config.backoff_s, config.read_timeout_s
             )
             application.state.provider = GuardedProvider(
-                dispatcher, router, restore=config.restore_pii, cache=cache
+                dispatcher,
+                router,
+                restore=config.restore_pii,
+                cache=cache,
+                memo_entries=config.vector_memo_entries,
+                memo_ttl=min(config.l1_ttl_s, config.cache_ttl_s),
             )
             yield
 
     app = FastAPI(title="Sentinel-LLM", version="0.1.0", lifespan=lifespan)
     app.add_middleware(RequestLog)
     app.include_router(router)
+    app.include_router(playground_router)
 
     @app.exception_handler(GatewayError)
     async def gateway_error(request: Request, exc: GatewayError) -> JSONResponse:

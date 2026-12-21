@@ -9,7 +9,9 @@ from sentinel_llm.application.billing import Bill
 from sentinel_llm.application.cache import (
     Answer,
     CacheInfo,
+    ExpiringLRU,
     SemanticCache,
+    cache_scope,
     capture,
     digest,
     find,
@@ -23,10 +25,11 @@ from sentinel_llm.application.chat import (
 )
 from sentinel_llm.application.dispatch import Dispatcher, Trace
 from sentinel_llm.application.responses import protect_json, protect_stream
+from sentinel_llm.application.tool_safety import inspect_message
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.domain.injection import detect
 from sentinel_llm.domain.privacy import SECRET_FIELDS, Privacy
-from sentinel_llm.domain.routing import SemanticRouter
+from sentinel_llm.domain.routing import Plan, SemanticRouter
 from sentinel_llm.infrastructure.telemetry import current, stage
 
 
@@ -66,6 +69,7 @@ def _prepare(chat: ChatRequest) -> dict[str, JsonValue]:
     assert isinstance(messages, list)
     for message in messages:
         assert isinstance(message, dict)
+        inspect_message(message)
         content = message.get("content")
         if not isinstance(content, list):
             continue
@@ -103,11 +107,15 @@ class GuardedProvider:
         *,
         restore: bool,
         cache: SemanticCache | None = None,
+        memo_entries: int = 0,
+        memo_ttl: int = 120,
     ) -> None:
         self._provider = provider
         self._router = router
         self._restore = restore
         self._cache = cache
+        self._plans = ExpiringLRU[Plan](memo_entries)
+        self._memo_ttl = memo_ttl
 
     @asynccontextmanager
     async def complete(
@@ -115,11 +123,28 @@ class GuardedProvider:
     ) -> AsyncIterator[ChatResult]:
         privacy = Privacy(self._restore)
         with stage("security_guardrails") as span:
-            data = _prepare(chat)
-            rule, masked = await asyncio.gather(
-                asyncio.to_thread(detect, _strings(data)),
-                asyncio.to_thread(_protected, data, privacy),
-            )
+            extra = chat.model_extra or {}
+            if (
+                len(chat.messages) <= 4
+                and all(
+                    isinstance(msg.content, str)
+                    and len(msg.content) <= 128
+                    and msg.model_fields_set <= {"role", "content"}
+                    for msg in chat.messages
+                )
+                and set(extra) <= {"max_tokens", "temperature"}
+                and all(type(value) in (int, float) for value in extra.values())
+            ):
+                # Avoid two executor round trips for bounded, simple text requests.
+                data = _prepare(chat)
+                rule = detect(_strings(data))
+                masked = _protected(data, privacy)
+            else:
+                data = await asyncio.to_thread(_prepare, chat)
+                rule, masked = await asyncio.gather(
+                    asyncio.to_thread(detect, _strings(data)),
+                    asyncio.to_thread(_protected, data, privacy),
+                )
             span.set_attribute("security.blocked", bool(rule))
             if rule:
                 raise GatewayError(
@@ -137,8 +162,18 @@ class GuardedProvider:
             and len(last.content) <= 8192
         ):
             observation.question = last.content
+        route_key = None
+        if (
+            masked.model == "auto"
+            and self._cache
+            and not info.no_store
+            and not privacy.has_entities
+            and (scope := cache_scope(masked, info.audience))
+        ):
+            route_key = digest(scope)
         with stage("semantic_router") as span:
-            plan = await self._router.plan(masked)
+            known = self._plans.get(route_key) if route_key else None
+            plan = known or await self._router.plan(masked)
             span.set_attribute("sentinel.route", plan.tier)
         primary = plan.targets[0]
         trace.route = plan.tier
@@ -151,9 +186,13 @@ class GuardedProvider:
             if cache is not None and not privacy.has_entities:
                 lookup = await find(cache, routed, info, plan.vector)
             span.set_attribute("cache.result", info.status)
+            if info.layer:
+                span.set_attribute("cache.layer", info.layer)
             if info.similarity is not None:
                 span.set_attribute("cache.similarity", info.similarity)
         if lookup is not None and lookup.answer is not None:
+            if route_key and not known:
+                self._plans.put(route_key, plan, self._memo_ttl)
             await bill.cached(primary)
             yield replay(routed, lookup.answer)
             return
@@ -163,6 +202,8 @@ class GuardedProvider:
             if not result.cacheable or trace.fallback:
                 info.status = "BYPASS"
                 lookup = None
+            if lookup and route_key and not known:
+                self._plans.put(route_key, plan, self._memo_ttl)
             if isinstance(result, Completion):
                 body = protect_json(json.loads(result.body), privacy)
                 if cache is not None and lookup is not None:

@@ -14,7 +14,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Span, SpanKind, StatusCode, get_current_span
+from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, StatusCode, get_current_span
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 
@@ -43,7 +43,9 @@ class Metrics:
         )
         self.cache = Counter("sentinel_cache", "Chat cache outcomes", ["result"], registry=registry)
         self.ratio = Gauge("sentinel_cache_hit_ratio", "Hits / (hits + misses)", registry=registry)
-        self.blocks = Counter("sentinel_security_blocks", "Blocked injections", registry=registry)
+        self.blocks = Counter(
+            "sentinel_security_blocks", "Security policy blocks", registry=registry
+        )
         self.spend = Counter("sentinel_spend_usd", "Settled USD in this process", registry=registry)
         self.fallbacks = Counter("sentinel_fallbacks", "Chats using fallback", registry=registry)
         self.evaluations = Counter(
@@ -69,6 +71,7 @@ class Telemetry:
             resource=Resource({"service.name": service}), shutdown_on_exit=False
         )
         self.memory = InMemorySpanExporter() if config.trace_memory else None
+        self.exporting = bool(self.memory or config.otlp_endpoint)
         if self.memory:
             self.provider.add_span_processor(SimpleSpanProcessor(self.memory))
         if config.otlp_endpoint:
@@ -150,6 +153,11 @@ def stage(name: str, kind: SpanKind = SpanKind.INTERNAL) -> Iterator[Span]:
     observation = current.get()
     if observation is None:
         yield get_current_span()
+        return
+    # Without an exporter, retain HTTP roots and outbound propagation but avoid
+    # allocating internal spans whose attributes would be immediately discarded.
+    if kind == SpanKind.INTERNAL and not observation.telemetry.exporting:
+        yield INVALID_SPAN
         return
     with observation.telemetry.tracer.start_as_current_span(
         name, kind=kind, record_exception=False, set_status_on_exception=False

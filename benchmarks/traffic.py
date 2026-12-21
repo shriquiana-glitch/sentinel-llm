@@ -114,7 +114,9 @@ async def send(
 ) -> Result:
     stream = kind.startswith("sse_")
     hit = kind.endswith("hit")
-    query = ATTACK if kind == "attack" else QUESTION if kind.endswith("miss") else PARAPHRASE
+    query = ATTACK if kind == "attack" else PARAPHRASE
+    if kind.endswith("miss") or kind == "exact_hit":
+        query = QUESTION
     body = {
         "model": MODEL,
         "temperature": 0,
@@ -151,6 +153,8 @@ async def send(
         check(actual == expected_cache, f"{kind}: X-Cache={actual}. Check local BGE weights.")
         if hit:
             check(float(response.headers["x-cache-similarity"]) >= 0.95, "Below threshold")
+            layer = "L1" if kind == "exact_hit" else "L2"
+            check(response.headers["x-cache-layer"] == layer, f"Expected {layer}")
         if not stream or hit:
             check(
                 Decimal(response.headers["x-cost-usd"]) == Decimal(usd(0 if hit else CHARGE)),

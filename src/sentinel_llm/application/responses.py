@@ -1,5 +1,6 @@
 """Protect standard JSON and fragmented OpenAI SSE responses."""
 
+import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from pydantic import JsonValue
 
 from sentinel_llm.application.chat import GatewayError
+from sentinel_llm.application.tool_safety import inspect_frames, inspect_message
 from sentinel_llm.domain.privacy import SECRET_FIELDS, Privacy, safe_cut
 
 type Object = dict[str, JsonValue]
@@ -163,12 +165,22 @@ def _clean(
 
 
 def protect_json(body: Object, privacy: Privacy) -> Object:
+    choices = body.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if isinstance(choice, dict):
+                for field in ("message", "delta"):
+                    message = choice.get(field)
+                    if isinstance(message, dict):
+                        inspect_message(message, privacy)
     _clean(body, (), privacy)
     return body
 
 
 async def protect_stream(events: AsyncIterator[bytes], privacy: Privacy) -> AsyncIterator[bytes]:
     stream = _Stream(privacy)
+    held: list[tuple[Object, int]] = []
+    buffered = 0
     async for event in events:
         # Only data carries OpenAI output. Never relay arbitrary comments or event IDs.
         lines = event.decode().split("\n")
@@ -179,6 +191,10 @@ async def protect_stream(events: AsyncIterator[bytes], privacy: Privacy) -> Asyn
             continue
         payload = "\n".join(fields)
         if payload.strip() == "[DONE]":
+            if held:
+                await asyncio.to_thread(inspect_frames, held, privacy)
+                for frame, size in held:
+                    stream.append(frame, size)
             stream.finish()
             for complete in stream.ready():
                 yield complete
@@ -190,6 +206,22 @@ async def protect_stream(events: AsyncIterator[bytes], privacy: Privacy) -> Asyn
             raise _invalid() from exc
         if not isinstance(body, dict):
             raise _invalid()
+        choices = body.get("choices")
+        if held or (
+            isinstance(choices, list)
+            and any(
+                isinstance(choice, dict)
+                and isinstance(message := choice.get(field), dict)
+                and ("tool_calls" in message or "function_call" in message)
+                for choice in choices
+                for field in ("message", "delta")
+            )
+        ):
+            buffered += len(event)
+            if buffered + stream.size > _MAX_PENDING_BYTES or len(held) >= 2048:
+                raise _invalid()
+            held.append((body, len(event)))
+            continue
         stream.append(body, len(event))
         for complete in stream.ready():
             yield complete

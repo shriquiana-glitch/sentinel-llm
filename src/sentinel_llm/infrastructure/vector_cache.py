@@ -13,7 +13,7 @@ from uuid import uuid4
 import structlog
 from qdrant_client import AsyncQdrantClient, models
 
-from sentinel_llm.application.cache import Lookup, SemanticCache, digest
+from sentinel_llm.application.cache import ExpiringLRU, Lookup, SemanticCache, digest
 from sentinel_llm.infrastructure.download_model import FILES, verified
 from sentinel_llm.infrastructure.settings import Settings
 
@@ -91,6 +91,9 @@ class QdrantCache:
         self.ttl = config.cache_ttl_s
         self.capacity = config.cache_max_entries
         self.local = config.qdrant_url is None
+        self.l1_ttl = min(config.l1_ttl_s, self.ttl)
+        self.exact = ExpiringLRU[str](min(config.l1_max_entries, self.capacity), lambda: time())
+        self.vectors = ExpiringLRU[list[float]](config.vector_memo_entries)
         self.namespace = digest(
             [
                 _MODEL,
@@ -119,6 +122,13 @@ class QdrantCache:
 
     async def lookup(self, scope: str, query: str, vector: list[float] | None = None) -> Lookup:
         scope = digest([self.namespace, scope])
+        # Preserve case, whitespace and Unicode in prompts, including code and literals.
+        key = digest([scope, query])
+        cached = self.exact.get(key)
+        if cached is not None:
+            return Lookup(scope, [], 1.0, cached, key, "L1")
+        if vector is None:
+            vector = self.vectors.get(key)
         if vector is None:
             vector = await self.encoder.vector(query)
         result = await self.client.query_points(
@@ -134,7 +144,7 @@ class QdrantCache:
             ),
         )
         if not result.points:
-            return Lookup(scope, vector, None, None)
+            return Lookup(scope, vector, None, None, key)
         point = result.points[0]
         payload = point.payload or {}
         if payload.get("scope") != scope or not math.isfinite(point.score):
@@ -142,7 +152,10 @@ class QdrantCache:
         score = max(-1.0, min(1.0, point.score))
         text = payload.get("answer")
         hit = isinstance(text, str) and score >= self.threshold
-        return Lookup(scope, vector, score, text if hit else None)
+        if hit:
+            # Reuse the query vector, never turn a paraphrase into a new answer anchor.
+            self.vectors.put(key, vector, min(self.l1_ttl, float(payload["expires"]) - time()))
+        return Lookup(scope, vector, score, text if hit else None, key)
 
     async def store(self, lookup: Lookup, answer: str) -> None:
         async with self._write_lock:
@@ -161,6 +174,10 @@ class QdrantCache:
                 payload={"scope": lookup.scope, "answer": answer, "expires": now + self.ttl},
             )
             await self.client.upsert(_COLLECTION, points=[point], wait=True)
+            if lookup.key:
+                remaining = min(self.l1_ttl, self.ttl) - (time() - now)
+                self.exact.put(lookup.key, answer, remaining)
+                self.vectors.put(lookup.key, lookup.vector, remaining)
             if self.local:
                 if recycle:
                     self._order.popleft()
