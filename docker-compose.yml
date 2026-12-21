@@ -4,9 +4,17 @@ services:
     build: .
     volumes:
       - ./.models:/app/.models:ro
+      - accounting:/app/data
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      SENTINEL_AUTH_REQUIRED: ${SENTINEL_AUTH_REQUIRED:-false}
+      SENTINEL_AUTH_SECRET:
+      SENTINEL_TENANTS:
+      SENTINEL_API_KEYS:
+      SENTINEL_PRICES:
+      SENTINEL_DEFAULT_OUTPUT_TOKENS: ${SENTINEL_DEFAULT_OUTPUT_TOKENS:-1024}
+      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:-sqlite+aiosqlite:////app/data/sentinel.db}
       SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:-redis://redis:6379/0}
       SENTINEL_RATE_CAPACITY: ${SENTINEL_RATE_CAPACITY:-60}
       SENTINEL_RATE_REFILL_PER_S: ${SENTINEL_RATE_REFILL_PER_S:-1}
@@ -47,6 +55,21 @@ services:
       timeout: 3s
       retries: 3
 
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: sentinel
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD:
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "sentinel", "-d", "sentinel"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   redis:
     image: redis:8-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
@@ -73,5 +96,7 @@ services:
       retries: 5
 
 volumes:
+  accounting:
+  postgres_data:
   models:
   vectors:

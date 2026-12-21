@@ -1,6 +1,6 @@
 # Run Sentinel-LLM locally
 
-The gateway exposes `POST /v1/chat/completions` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep the service on loopback. Caller authentication and spending limits are still absent. Read about [security guardrails](security.md) and [routing, rate limits and recovery](routing-and-resilience.md).
+The gateway exposes `POST /v1/chat/completions`, `GET /v1/usage/{request_id}` and `GET /healthz`. Health reports process liveness. Use a chat request to verify a model. Keep open mode on loopback. See [API keys, receipts and budgets](finops.md), [security guardrails](security.md) and [routing, rate limits and recovery](routing-and-resilience.md).
 
 ## Run without containers
 

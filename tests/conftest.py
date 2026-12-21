@@ -13,3 +13,4 @@ def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     # Only cache-specific tests opt into embeddings. No implicit model download.
     monkeypatch.setenv("SENTINEL_CACHE_ENABLED", "false")
+    monkeypatch.setenv("SENTINEL_DATABASE_URL", "sqlite+aiosqlite:///:memory:")

@@ -5,6 +5,7 @@ import json
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -12,8 +13,9 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import AnyHttpUrl
+from pydantic import AnyHttpUrl, SecretStr
 
+from sentinel_llm.domain.finops import Budget, Key, Price, signature
 from sentinel_llm.domain.routing import Target
 from sentinel_llm.infrastructure.settings import ProviderSettings, Settings
 from sentinel_llm.infrastructure.traffic import TrafficControl
@@ -285,6 +287,125 @@ async def test_live_semantic_cache(real: bool) -> None:
 
 
 _PATH = "/v1/chat/completions"
+
+
+def _finops(base: str, budget: str) -> Settings:
+    secret = SecretStr("local-tests-only-" + "x" * 32)
+    return Settings(
+        upstream_base_url=AnyHttpUrl(f"{base}/v1"),
+        auth_required=True,
+        auth_secret=secret,
+        api_keys={
+            key: Key(tenant="team", digest=signature("test-" + key, secret))
+            for key in ("alpha", "beta")
+        },
+        tenants={"team": Budget(budget_usd=Decimal(budget))},
+        prices={
+            "demo": Price(input_usd_per_million=Decimal(0), output_usd_per_million=Decimal(1000))
+        },
+    )
+
+
+async def test_live_finops_concurrent_tenant_budget() -> None:
+    backend = FastAPI()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    @backend.post(_PATH)
+    async def generate(request: Request) -> Response:
+        nonlocal calls
+        assert "authorization" not in request.headers
+        calls += 1
+        if calls == 3:
+            entered.set()
+        await release.wait()
+        return JSONResponse(
+            {
+                "choices": [{"message": {"content": "Hello"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+            }
+        )
+
+    async with serve(backend) as base:
+        app = create_app(_finops(base, "0.003"))
+        async with (
+            serve(app) as url,
+            httpx.AsyncClient(base_url=url, timeout=20, trust_env=False) as client,
+        ):
+            body = {**_body("hello", "demo"), "max_tokens": 1}
+            denied = await client.post(_PATH, json=body)
+            assert denied.status_code == 401 and calls == 0
+
+            async def ask(key: str) -> httpx.Response:
+                return await client.post(
+                    _PATH, headers={"Authorization": "Bearer test-" + key}, json=body
+                )
+
+            pending = [asyncio.create_task(ask(k)) for k in ("alpha", "beta", "alpha")]
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                blocked = await asyncio.gather(*(ask("beta") for _ in range(7)))
+                assert all(r.status_code == 402 for r in blocked)
+                assert calls == 3
+            finally:
+                release.set()
+                completed = await asyncio.gather(*pending)
+            assert all(
+                r.status_code == 200 and r.headers["x-cost-usd"] == "0.001" for r in completed
+            )
+            rejected = await ask("alpha")
+            assert rejected.status_code == 402 and rejected.headers["x-budget-remaining"] == "0"
+            assert calls == 3
+
+
+async def test_live_finops_streaming_receipt() -> None:
+    backend = FastAPI()
+    release = asyncio.Event()
+
+    async def events() -> AsyncIterator[str]:
+        yield 'data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n'
+        await release.wait()
+        yield 'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n'
+        yield 'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n'
+        yield "data: [DONE]\n\n"
+
+    @backend.post(_PATH)
+    async def generate(request: Request) -> Response:
+        assert (await request.json())["stream_options"]["include_usage"] is True
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    async with serve(backend) as base:
+        config = _finops(base, "0.01")
+        config.prices["demo"] = Price(
+            input_usd_per_million=Decimal("1.5"), output_usd_per_million=Decimal("3.75")
+        )
+        async with (
+            serve(create_app(config)) as url,
+            httpx.AsyncClient(base_url=url, timeout=15, trust_env=False) as client,
+        ):
+            body = {**_body("hello", "demo", True), "max_tokens": 6}
+            headers = {"Authorization": "Bearer test-alpha"}
+            async with client.stream("POST", _PATH, json=body, headers=headers) as response:
+                assert response.status_code == 200
+                assert response.headers["x-usage-source"] == "pending"
+                assert "x-cost-usd" not in response.headers
+                path = response.headers["x-usage-receipt"]
+                assert path == "/v1/usage/" + response.headers["x-request-id"]
+                lines = response.aiter_lines()
+                assert "Hello " in await anext(lines)
+                pending = (await client.get(path, headers=headers)).json()
+                assert pending["source"] == "pending" and pending["cost_usd"] is None
+                assert pending["reserved_usd"] == response.headers["x-cost-reserved-usd"]
+                release.set()
+                frames = [line async for line in lines if line]
+                assert frames[-1] == "data: [DONE]"
+            receipt = (await client.get(path, headers=headers)).json()
+            assert receipt["cost_usd"] == "0.00002925"
+            assert receipt["prompt_tokens"] == 12 and receipt["completion_tokens"] == 3
+            assert receipt["source"] == "provider"
+            forbidden = await client.get(path, headers={"Authorization": "Bearer test-beta"})
+            assert forbidden.status_code == 404
 
 
 def _body(text: str, model: str = "auto", stream: bool = False) -> dict[str, object]:

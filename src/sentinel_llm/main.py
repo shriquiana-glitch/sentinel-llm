@@ -8,12 +8,14 @@ from fastapi.responses import JSONResponse
 
 from sentinel_llm.api.logging import RequestLog, configure_logging
 from sentinel_llm.api.routes import router
+from sentinel_llm.application.auth import Authenticator
 from sentinel_llm.application.cache import digest
 from sentinel_llm.application.chat import GatewayError
 from sentinel_llm.application.dispatch import Dispatcher, Endpoint
 from sentinel_llm.application.guardrails import GuardedProvider
 from sentinel_llm.application.traffic import Traffic
 from sentinel_llm.domain.routing import SemanticRouter
+from sentinel_llm.infrastructure.ledger import open_ledger
 from sentinel_llm.infrastructure.provider import OpenAIProvider, build_client
 from sentinel_llm.infrastructure.settings import Settings
 from sentinel_llm.infrastructure.traffic import open_traffic
@@ -35,6 +37,11 @@ def create_app(
         async with AsyncExitStack() as stack:
             control = traffic or await stack.enter_async_context(open_traffic(config))
             application.state.traffic = control
+            application.state.auth = Authenticator(config)
+            application.state.config = config
+            application.state.ledger = await stack.enter_async_context(
+                open_ledger(config.database_url.get_secret_value(), getattr(control, "redis", None))
+            )
             cache = await stack.enter_async_context(open_cache(config, embeddings))
             router = SemanticRouter(
                 config.routes,
@@ -79,6 +86,10 @@ def create_app(
         request.state.error_code = exc.code
         request.state.guardrail_rule = exc.rule
         headers = {"Cache-Control": "no-store"}
+        if exc.status == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+        if bill := getattr(request.state, "bill", None):
+            headers.update(bill.headers())
         if limit := getattr(request.state, "limit", None):
             headers.update(limit.headers())
         if exc.retry_after:

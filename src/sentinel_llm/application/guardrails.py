@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from pydantic import JsonValue
 
+from sentinel_llm.application.billing import Bill
 from sentinel_llm.application.cache import (
     Answer,
     CacheInfo,
@@ -109,7 +110,7 @@ class GuardedProvider:
 
     @asynccontextmanager
     async def complete(
-        self, chat: ChatRequest, info: CacheInfo, trace: Trace
+        self, chat: ChatRequest, info: CacheInfo, trace: Trace, bill: Bill
     ) -> AsyncIterator[ChatResult]:
         privacy = Privacy(self._restore)
         data = _prepare(chat)
@@ -132,9 +133,10 @@ class GuardedProvider:
         if cache is not None and not privacy.has_entities:
             lookup = await find(cache, routed, info, plan.vector)
             if lookup is not None and lookup.answer is not None:
+                await bill.cached(primary)
                 yield replay(routed, lookup.answer)
                 return
-        async with self._provider.complete(routed, plan, trace) as result:
+        async with self._provider.complete(routed, plan, trace, bill) as result:
             if not result.cacheable or trace.fallback:
                 info.status = "BYPASS"
                 lookup = None

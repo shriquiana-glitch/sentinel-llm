@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Self
 
@@ -13,6 +14,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from sentinel_llm.domain.finops import Budget, Key, Price
 from sentinel_llm.domain.routing import Target
 
 
@@ -44,10 +46,21 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         allow_inf_nan=False,
+        hide_input_in_errors=True,
     )
 
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434/v1")
     upstream_api_key: SecretStr = SecretStr("")
+    auth_required: bool = False
+    auth_secret: SecretStr = SecretStr("")
+    tenants: dict[str, Budget] = {}
+    api_keys: dict[str, Key] = {}
+    database_url: SecretStr = SecretStr("sqlite+aiosqlite:///./sentinel.db")
+    default_output_tokens: int = Field(default=1024, ge=1, le=1000000)
+    prices: dict[str, Price] = {
+        name: Price(input_usd_per_million=Decimal(0), output_usd_per_million=Decimal(0))
+        for name in ("qwen2.5:0.5b", "qwen2.5:7b")
+    }
     providers: dict[str, ProviderSettings] = {}
     routes: dict[str, tuple[Target, ...]] = {
         "simple": (Target(model="qwen2.5:0.5b"), Target(model="qwen2.5:7b")),
@@ -87,6 +100,27 @@ class Settings(BaseSettings):
 
     _url = field_validator("upstream_base_url")(valid_url)
     _key = field_validator("upstream_api_key")(valid_key)
+
+    @model_validator(mode="after")
+    def validate_billing(self) -> Self:
+        if self.api_keys or self.tenants:
+            self.auth_required = True
+        if self.auth_required and len(self.auth_secret.get_secret_value()) < 32:
+            raise ValueError(
+                "Strict authentication requires a server secret of at least 32 characters"
+            )
+        if not self.database_url.get_secret_value().startswith(
+            ("sqlite+aiosqlite:///", "postgresql+asyncpg://")
+        ):
+            raise ValueError("Use an asynchronous SQLite or PostgreSQL URL")
+        for name in (*self.tenants, *self.api_keys):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name == "local":
+                raise ValueError("Use stable tenant and key identifiers other than local")
+        if any(key.tenant not in self.tenants for key in self.api_keys.values()):
+            raise ValueError("API key refers to an unknown tenant")
+        if len({key.digest for key in self.api_keys.values()}) != len(self.api_keys):
+            raise ValueError("Duplicate API key digest")
+        return self
 
     @model_validator(mode="after")
     def validate_pool(self) -> Self:

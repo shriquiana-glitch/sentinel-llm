@@ -32,6 +32,7 @@ class RequestLog:
 
         start = perf_counter()
         request_id = uuid4().hex
+        scope.setdefault("state", {})["request_id"] = request_id
         status = 500
         completed = False
 
@@ -49,9 +50,17 @@ class RequestLog:
         finally:
             state = scope.get("state", {})
             trace = state.get("routing")
+            bill = state.get("bill")
+            usage = getattr(bill, "usage", None)
             structlog.get_logger().info(
                 "http_request",
                 request_id=request_id,
+                tenant=bill.user.tenant if bill else None,
+                key_id=bill.user.key_id if bill else None,
+                cost_usd=bill.headers().get("X-Cost-USD") if bill else None,
+                prompt_tokens=usage.prompt if usage else None,
+                completion_tokens=usage.completion if usage else None,
+                usage_source=usage.source if usage else None,
                 route=getattr(scope.get("route"), "path", None),
                 method=scope["method"],
                 status=status,

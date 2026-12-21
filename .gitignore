@@ -19,3 +19,5 @@ wheels/
 htmlcov/
 .local-tools/
 .models/
+sentinel.db
+sentinel.db-*

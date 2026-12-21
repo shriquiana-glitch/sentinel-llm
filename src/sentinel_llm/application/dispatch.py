@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
+from sentinel_llm.application.billing import Bill
 from sentinel_llm.application.chat import ChatProvider, ChatResult, EventStream, GatewayError
 from sentinel_llm.application.traffic import Outcome, Traffic
 from sentinel_llm.domain.chat import ChatRequest
@@ -93,7 +94,7 @@ class Dispatcher:
 
     @asynccontextmanager
     async def complete(
-        self, chat: ChatRequest, plan: Plan, trace: Trace
+        self, chat: ChatRequest, plan: Plan, trace: Trace, bill: Bill
     ) -> AsyncIterator[ChatResult]:
         last: GatewayError | None = None
         waits: list[int] = []
@@ -115,12 +116,13 @@ class Dispatcher:
                     waits.append(permit.retry_after)
                     break
                 attempt = _Attempt()
-                trace.attempts += 1
                 try:
                     async with AsyncExitStack() as stack:
+                        prepared = await stack.enter_async_context(bill.attempt(request, target))
+                        trace.attempts += 1
                         try:
                             result = await stack.enter_async_context(
-                                endpoint.provider.complete(request)
+                                endpoint.provider.complete(prepared)
                             )
                             if isinstance(result, EventStream):
                                 try:
@@ -148,7 +150,7 @@ class Dispatcher:
                                 break
                             continue
                         # Consumer failures after this point must not start a second answer.
-                        yield result
+                        yield await bill.track(result)
                         return
                 finally:
                     await self.traffic.finish(permit, attempt.outcome)

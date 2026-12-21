@@ -4,7 +4,7 @@ The gateway runs two local checks concurrently before opening an upstream reques
 
 ## Response policy
 
-The default is `SENTINEL_RESTORE_PII=false`. To enable contact restoration for a trusted local deployment, set `SENTINEL_RESTORE_PII=true` in `.env` and restart the gateway. The request body cannot enable it. Keep it disabled for shared deployments. The gateway has no caller authentication yet.
+The default is `SENTINEL_RESTORE_PII=false`. To enable contact restoration for a trusted local deployment, set `SENTINEL_RESTORE_PII=true` in `.env` and restart the gateway. The request body cannot enable it. Keep it disabled for shared deployments and configure [caller authentication](finops.md).
 
 | Recognized input | Default | With restoration enabled |
 | --- | --- | --- |

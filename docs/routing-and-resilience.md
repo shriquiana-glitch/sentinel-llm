@@ -56,7 +56,7 @@ SENTINEL_ROUTES='{"simple":[{"model":"qwen2.5:0.5b"},{"provider":"standby","mode
 SENTINEL_ROUTE_EXAMPLES='{"simple":["Translate this text","Resume este correo"],"complex":["Analyze tradeoffs in distributed systems","Encuentra una condición de carrera"]}'
 ```
 
-Each provider has its own HTTP pool and credentials. An alternate provider never inherits the default bearer token. A remote endpoint receives masked prompts, subject to the [recognizer limits](security.md). Only configure services authorized to receive those messages. Keep the service local until authentication is in place. Route aliases are selectable by callers.
+Each provider has its own HTTP pool and credentials. An alternate provider never inherits the default bearer token. A remote endpoint receives masked prompts, subject to the [recognizer limits](security.md). Only configure services authorized to receive those messages. Enable [authentication and budgets](finops.md) before sharing the gateway. Route aliases are selectable by callers.
 
 ## Failure handling
 
@@ -70,7 +70,7 @@ Retries against the same target default to zero. Enable up to three for workload
 
 ## Token bucket and state
 
-A bucket holds 60 requests by default and refills continuously at one per second. The key is a digest of the Authorization header, X-API-Key or client IP in that order. Caller-supplied values are unverified. Do not rely on these limits for identity enforcement or billing. The gateway returns HTTP 429 with a whole-second `Retry-After` when the bucket is empty.
+A bucket holds 60 requests by default and refills continuously at one per second. Strict mode scopes the bucket to a verified tenant and key ID. Open mode hashes the Authorization header, X-API-Key or client IP in that order and accepts unverified identifiers. The gateway returns HTTP 429 with a whole-second `Retry-After` when the bucket is empty. Budget rejection uses HTTP 402.
 
 Compose starts a private Redis service. For native use set `SENTINEL_REDIS_URL` to an existing server or leave it unset for process-local state. The Redis implementation uses [atomic Lua scripts](https://redis.io/docs/latest/develop/programmability/eval-intro/) and the Redis server clock for admission and breaker transitions.
 
