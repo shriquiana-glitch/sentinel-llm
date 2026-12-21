@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from time import monotonic, time
+from time import monotonic, time, time_ns
 from typing import cast
 
 import structlog
@@ -15,7 +15,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from sentinel_llm.application.chat import GatewayError
+from sentinel_llm.domain.evaluation import Sample, Scores
 from sentinel_llm.domain.finops import Principal, Usage, usd
+
+_EVALUATIONS = """CREATE TABLE IF NOT EXISTS sentinel_evaluations (
+    request_id TEXT PRIMARY KEY, tenant TEXT NOT NULL, cohort TEXT NOT NULL,
+    trace_id TEXT NOT NULL, judge TEXT NOT NULL, created_ns BIGINT NOT NULL,
+    relevance DOUBLE PRECISION NOT NULL, faithfulness DOUBLE PRECISION NOT NULL,
+    hallucination DOUBLE PRECISION NOT NULL, toxicity DOUBLE PRECISION NOT NULL,
+    quality DOUBLE PRECISION NOT NULL, drift DOUBLE PRECISION,
+    alerted INTEGER NOT NULL DEFAULT 0)"""
 
 _ACCOUNTS = """CREATE TABLE IF NOT EXISTS sentinel_accounts (
     account TEXT PRIMARY KEY, spent BIGINT NOT NULL DEFAULT 0,
@@ -100,6 +109,58 @@ class Ledger:
         async with self._transaction() as conn:
             await conn.execute(text(_ACCOUNTS))
             await conn.execute(text(_RECEIPTS))
+            await conn.execute(text(_EVALUATIONS))
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS sentinel_eval_window ON "
+                    "sentinel_evaluations(tenant, cohort, judge, created_ns DESC)"
+                )
+            )
+
+    async def audit(
+        self, sample: Sample, scores: Scores, judge: str, window: int, threshold: float
+    ) -> float | None:
+        """Compare adjacent windows for the same tenant, serving model and judge."""
+        scope = {"tenant": sample.tenant, "cohort": sample.cohort, "judge": judge}
+        async with self._transaction() as conn:
+            inserted = await conn.execute(
+                text("""
+                INSERT INTO sentinel_evaluations
+                (request_id,tenant,cohort,trace_id,judge,created_ns,relevance,faithfulness,
+                 hallucination,toxicity,quality) VALUES
+                (:rid,:tenant,:cohort,:trace,:judge,:created,:relevance,:faithfulness,
+                 :hallucination,:toxicity,:quality) ON CONFLICT(request_id) DO NOTHING
+            """),
+                {
+                    **scope,
+                    **scores.model_dump(),
+                    "rid": sample.request_id,
+                    "trace": sample.traceparent.split("-")[1],
+                    "created": time_ns(),
+                    "quality": scores.quality,
+                },
+            )
+            if not inserted.rowcount:
+                return None
+            rows = await conn.execute(
+                text("""
+                SELECT quality FROM sentinel_evaluations
+                WHERE tenant=:tenant AND cohort=:cohort AND judge=:judge
+                ORDER BY created_ns DESC, request_id DESC LIMIT :count
+            """),
+                {**scope, "count": 2 * window},
+            )
+            values = [float(value) for value in rows.scalars()]
+            if len(values) < 2 * window:
+                return None
+            drop = (sum(values[window:]) - sum(values[:window])) / window
+            await conn.execute(
+                text("""
+                UPDATE sentinel_evaluations SET drift=:drop, alerted=:alert WHERE request_id=:rid
+            """),
+                {"drop": drop, "alert": int(drop >= threshold), "rid": sample.request_id},
+            )
+            return drop if drop >= threshold else None
 
     async def snapshot(self, user: Principal) -> Snapshot:
         tenant, key = (name for name, _ in user.accounts)

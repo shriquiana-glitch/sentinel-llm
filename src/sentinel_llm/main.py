@@ -12,12 +12,14 @@ from sentinel_llm.application.auth import Authenticator
 from sentinel_llm.application.cache import digest
 from sentinel_llm.application.chat import GatewayError
 from sentinel_llm.application.dispatch import Dispatcher, Endpoint
+from sentinel_llm.application.evaluation import open_evaluations
 from sentinel_llm.application.guardrails import GuardedProvider
 from sentinel_llm.application.traffic import Traffic
 from sentinel_llm.domain.routing import SemanticRouter
 from sentinel_llm.infrastructure.ledger import open_ledger
 from sentinel_llm.infrastructure.provider import OpenAIProvider, build_client
 from sentinel_llm.infrastructure.settings import Settings
+from sentinel_llm.infrastructure.telemetry import open_telemetry
 from sentinel_llm.infrastructure.traffic import open_traffic
 from sentinel_llm.infrastructure.vector_cache import Encoder, SharedEmbeddings, open_cache
 
@@ -35,12 +37,19 @@ def create_app(
         config = settings or Settings()
         embeddings = SharedEmbeddings(config.embedding_dir, encoder)
         async with AsyncExitStack() as stack:
+            telemetry = await stack.enter_async_context(open_telemetry(config))
+            application.state.telemetry = telemetry
             control = traffic or await stack.enter_async_context(open_traffic(config))
             application.state.traffic = control
             application.state.auth = Authenticator(config)
             application.state.config = config
             application.state.ledger = await stack.enter_async_context(
                 open_ledger(config.database_url.get_secret_value(), getattr(control, "redis", None))
+            )
+            application.state.evaluations = await stack.enter_async_context(
+                open_evaluations(
+                    config, application.state.ledger, telemetry, getattr(control, "redis", None)
+                )
             )
             cache = await stack.enter_async_context(open_cache(config, embeddings))
             router = SemanticRouter(

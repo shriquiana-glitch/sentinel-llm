@@ -94,7 +94,7 @@ class TrafficControl:
             return None
         try:
             # redis-py shares its EVAL annotation with the synchronous client.
-            reply = self.redis.eval(script, 1, key, *args)
+            reply = self.redis.eval(script, 1, key, *map(str, args))
             result = await cast(Awaitable[object], reply)
             if not isinstance(result, list) or not all(isinstance(n, int) for n in result):
                 raise RedisError("Unexpected control script result")

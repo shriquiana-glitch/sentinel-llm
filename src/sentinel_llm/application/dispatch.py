@@ -6,11 +6,14 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
+from opentelemetry.trace import SpanKind, StatusCode
+
 from sentinel_llm.application.billing import Bill
 from sentinel_llm.application.chat import ChatProvider, ChatResult, EventStream, GatewayError
 from sentinel_llm.application.traffic import Outcome, Traffic
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.domain.routing import Plan
+from sentinel_llm.infrastructure.telemetry import stage
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +123,10 @@ class Dispatcher:
                     async with AsyncExitStack() as stack:
                         prepared = await stack.enter_async_context(bill.attempt(request, target))
                         trace.attempts += 1
+                        span = stack.enter_context(stage("upstream_inference", SpanKind.CLIENT))
+                        span.set_attribute("gen_ai.provider.name", target.provider)
+                        span.set_attribute("sentinel.attempt", trace.attempts)
+                        span.set_attribute("sentinel.fallback", trace.fallback)
                         try:
                             result = await stack.enter_async_context(
                                 endpoint.provider.complete(prepared)
@@ -138,6 +145,8 @@ class Dispatcher:
                             else:
                                 attempt.outcome = "success"
                         except GatewayError as exc:
+                            span.set_status(StatusCode.ERROR)
+                            span.set_attribute("error.type", exc.code)
                             if not exc.transient:
                                 attempt.outcome = "success"
                                 raise

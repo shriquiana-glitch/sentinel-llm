@@ -1,4 +1,14 @@
 name: sentinel-llm
+x-evaluation: &evaluation
+  SENTINEL_OTLP_ENDPOINT:
+  SENTINEL_JUDGE_BASE_URL:
+  SENTINEL_JUDGE_API_KEY:
+  SENTINEL_JUDGE_MODEL: ${SENTINEL_JUDGE_MODEL:-qwen2.5:7b}
+  SENTINEL_JUDGE_TIMEOUT_S: ${SENTINEL_JUDGE_TIMEOUT_S:-15}
+  SENTINEL_DRIFT_WINDOW: ${SENTINEL_DRIFT_WINDOW:-20}
+  SENTINEL_DRIFT_THRESHOLD: ${SENTINEL_DRIFT_THRESHOLD:-0.15}
+  SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:-sqlite+aiosqlite:////app/data/sentinel.db}
+  SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:-redis://redis:6379/0}
 services:
   gateway:
     build: .
@@ -8,14 +18,16 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      <<: *evaluation
+      SENTINEL_EVALUATION_SAMPLE_RATE: ${SENTINEL_EVALUATION_SAMPLE_RATE:-0.2}
+      SENTINEL_EVALUATION_QUEUE_SIZE: ${SENTINEL_EVALUATION_QUEUE_SIZE:-128}
+      SENTINEL_EVALUATION_BACKEND: ${SENTINEL_EVALUATION_BACKEND:-auto}
       SENTINEL_AUTH_REQUIRED: ${SENTINEL_AUTH_REQUIRED:-false}
       SENTINEL_AUTH_SECRET:
       SENTINEL_TENANTS:
       SENTINEL_API_KEYS:
       SENTINEL_PRICES:
       SENTINEL_DEFAULT_OUTPUT_TOKENS: ${SENTINEL_DEFAULT_OUTPUT_TOKENS:-1024}
-      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:-sqlite+aiosqlite:////app/data/sentinel.db}
-      SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:-redis://redis:6379/0}
       SENTINEL_RATE_CAPACITY: ${SENTINEL_RATE_CAPACITY:-60}
       SENTINEL_RATE_REFILL_PER_S: ${SENTINEL_RATE_REFILL_PER_S:-1}
       SENTINEL_BREAKER_FAILURES: ${SENTINEL_BREAKER_FAILURES:-3}
@@ -54,6 +66,30 @@ services:
       interval: 15s
       timeout: 3s
       retries: 3
+
+  worker:
+    build: .
+    command: ["python", "-m", "sentinel_llm.worker"]
+    environment: *evaluation
+    depends_on:
+      gateway:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - accounting:/app/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    profiles: ["tracing"]
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
 
   postgres:
     image: postgres:17-alpine

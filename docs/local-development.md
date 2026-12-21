@@ -19,7 +19,7 @@ The model installer verifies the local FastEmbed weights. Skip it to run the pro
 
 ## Run with Compose
 
-Docker Compose starts a private Redis service and an isolated Ollama service with a persistent model volume. Only the gateway publishes a host port. Model downloads require network access.
+Docker Compose starts Redis, the ARQ evaluation worker and an isolated Ollama service with a persistent model volume. By default only the gateway publishes a host port. Model downloads require network access. See [traces, metrics and evaluation](observability.md) for the optional Jaeger profile and the local evaluation mode.
 
 ```powershell
 docker compose config --quiet

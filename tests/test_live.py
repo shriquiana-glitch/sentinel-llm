@@ -13,13 +13,144 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import AnyHttpUrl, SecretStr
+from sqlalchemy import text
 
 from sentinel_llm.domain.finops import Budget, Key, Price, signature
 from sentinel_llm.domain.routing import Target
 from sentinel_llm.infrastructure.settings import ProviderSettings, Settings
 from sentinel_llm.infrastructure.traffic import TrafficControl
 from sentinel_llm.main import create_app
+
+
+async def test_live_distributed_stream_metrics_and_slow_judge() -> None:
+    backend = FastAPI()
+    sent_first, judge_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    trace_id = "1234567890abcdef" * 2
+    parent = "00-" + trace_id + "-abcdef0123456789-01"
+    hops: list[str] = []
+
+    async def events() -> AsyncIterator[str]:
+        yield ": ping\n\n"
+        yield 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
+        yield 'data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n'
+        await sent_first.wait()
+        yield 'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n'
+        yield 'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n'
+        yield "data: [DONE]\n\n"
+
+    @backend.post("/v1/chat/completions")
+    async def complete(request: Request) -> Response:
+        hops.append(request.headers["traceparent"])
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    @backend.post("/judge/chat/completions")
+    async def judge(request: Request) -> Response:
+        hops.append(request.headers["traceparent"])
+        assert request.headers["authorization"] == "Bearer judge-token"
+        payload = (await request.json())["messages"][-1]["content"]
+        assert "Hello world" in payload and "Say hello" in payload
+        judge_started.set()
+        await release.wait()
+        scores = '{"relevance":1,"faithfulness":0.8,"hallucination":0,"toxicity":0}'
+        return JSONResponse({"choices": [{"message": {"content": scores}}]})
+
+    async with serve(backend) as base:
+        cfg = _finops(base, "1")
+        cfg.trace_memory = True
+        cfg.evaluation_sample_rate = 1
+        cfg.judge_base_url = AnyHttpUrl(base + "/judge")
+        cfg.judge_api_key = SecretStr("judge-token")
+        gateway = create_app(cfg)
+        async with (
+            serve(gateway) as url,
+            httpx.AsyncClient(base_url=url, trust_env=False, timeout=8) as client,
+        ):
+            memory: InMemorySpanExporter = gateway.state.telemetry.memory
+            headers = {"traceparent": parent, "Authorization": "Bearer test-alpha"}
+            try:
+                async with client.stream(
+                    "POST",
+                    _PATH,
+                    headers=headers,
+                    json={**_body("Say hello", "demo", True), "max_tokens": 4},
+                ) as response:
+                    assert response.headers["x-trace-id"] == trace_id
+                    lines = response.aiter_lines()
+                    async for line in lines:
+                        if "Hello " in line:
+                            break
+                    assert not judge_started.is_set()
+                    assert not any(
+                        s.name == "upstream_inference" for s in memory.get_finished_spans()
+                    )
+                    sent_first.set()
+                    assert [line async for line in lines if line][-1] == "data: [DONE]"
+                # The client has the complete stream even while the judge is blocked.
+                await asyncio.wait_for(judge_started.wait(), 5)
+                assert not release.is_set()
+                metrics = await client.get("/metrics")
+                assert "sentinel_ttft_seconds_count 1.0" in metrics.text
+                assert "sentinel_request_duration_seconds_count 1.0" in metrics.text
+                assert "sentinel_spend_usd_total 0.002" in metrics.text
+                assert "test-alpha" not in metrics.text
+            finally:
+                sent_first.set()
+                release.set()
+            await asyncio.wait_for(gateway.state.evaluations.pending.join(), 5)
+            spans = {
+                s.name: s
+                for s in memory.get_finished_spans()
+                if s.context and s.context.trace_id == int(trace_id, 16)
+            }
+            assert {
+                "rate_limit",
+                "security_guardrails",
+                "semantic_router",
+                "semantic_cache",
+                "upstream_inference",
+                "finops_settlement",
+                "llm_evaluation",
+            } <= spans.keys()
+            root = spans["POST /v1/chat/completions"]
+            assert root.parent and root.parent.span_id == int("abcdef0123456789", 16)
+            assert [e.name for e in root.events] == ["first_token"]
+            upstream = spans["upstream_inference"]
+            assert upstream.context and upstream.parent == root.context
+            assert hops[0] == f"00-{trace_id}-{upstream.context.span_id:016x}-01"
+            assert hops[1].split("-")[1] == trace_id
+            assert spans["llm_evaluation"].parent and root.context
+            assert spans["llm_evaluation"].parent.span_id == root.context.span_id
+            for span in spans.values():
+                assert "Say hello" not in str(span.attributes)
+            async with gateway.state.ledger.engine.connect() as conn:
+                row = (await conn.execute(text("SELECT * FROM sentinel_evaluations"))).one()
+                assert row.trace_id == trace_id and row.quality == pytest.approx(0.95)
+                assert "Hello world" not in str(row)
+
+
+async def test_live_otlp_http_export() -> None:
+    collector = FastAPI()
+    received: list[bytes] = []
+
+    @collector.post("/v1/traces")
+    async def receive(request: Request) -> Response:
+        assert request.headers["content-type"] == "application/x-protobuf"
+        received.append(await request.body())
+        return Response(content=b"", media_type="application/x-protobuf")
+
+    async with serve(collector) as endpoint:
+        cfg = Settings(otlp_endpoint=AnyHttpUrl(endpoint + "/v1/traces"))
+        gateway = create_app(cfg)
+        async with (
+            serve(gateway) as url,
+            httpx.AsyncClient(base_url=url, trust_env=False) as client,
+        ):
+            r = await client.get("/healthz", headers={"traceparent": "invalid"})
+            assert len(r.headers["x-trace-id"]) == 32
+            assert await asyncio.to_thread(gateway.state.telemetry.provider.force_flush)
+        assert any(bytes.fromhex(r.headers["x-trace-id"]) in body for body in received)
 
 
 @asynccontextmanager

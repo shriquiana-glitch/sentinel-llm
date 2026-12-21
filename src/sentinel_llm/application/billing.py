@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 import structlog
 
+from sentinel_llm.application.cache import digest
 from sentinel_llm.application.chat import ChatResult, Completion, EventStream, GatewayError
 from sentinel_llm.application.usage import TokenMeter, prompt_payload
 from sentinel_llm.domain.chat import ChatRequest
@@ -14,6 +15,7 @@ from sentinel_llm.domain.finops import Price, Principal, Usage, usd
 from sentinel_llm.domain.routing import Target
 from sentinel_llm.infrastructure.ledger import Ledger, Snapshot
 from sentinel_llm.infrastructure.settings import Settings
+from sentinel_llm.infrastructure.telemetry import stage
 
 
 class Bill:
@@ -24,6 +26,7 @@ class Bill:
         self.config = config
         self.balance: Snapshot | None = None
         self.reserved = 0
+        self.cohort = ""
         self.usage: Usage | None = None
         self.cost: int | None = None
         self._price: Price | None = None
@@ -56,6 +59,7 @@ class Bill:
         return headers
 
     async def _reserve(self, target: Target, amount: int) -> None:
+        self.cohort = digest([target.provider, target.model])
         self.reserved = amount
         accepted, self.balance = await self.ledger.reserve(
             self.user,
@@ -73,7 +77,7 @@ class Bill:
         await self._reserve(target, 0)
         self.usage = Usage(0, 0, "cache")
         self.cost = 0
-        self.balance = await self.ledger.finish(self.user, self.request_id, self.usage, 0)
+        await self._settle()
 
     def _price_for(self, target: Target) -> Price | None:
         prices = self.config.prices
@@ -141,7 +145,19 @@ class Bill:
                     cost_usd=usd(self.cost),
                     reserved_usd=usd(self.reserved),
                 )
-        self.balance = await self.ledger.finish(self.user, self.request_id, self.usage, self.cost)
+        await self._settle()
+
+    async def _settle(self) -> None:
+        with stage("finops_settlement") as span:
+            self.balance = await self.ledger.finish(
+                self.user, self.request_id, self.usage, self.cost
+            )
+            if self.usage:
+                span.set_attribute("gen_ai.usage.input_tokens", self.usage.prompt)
+                span.set_attribute("gen_ai.usage.output_tokens", self.usage.completion)
+                span.set_attribute("sentinel.usage_source", self.usage.source)
+            if self.cost is not None:
+                span.set_attribute("sentinel.cost_usd", usd(self.cost))
         self._settled = True
 
     async def track(self, result: ChatResult) -> ChatResult:

@@ -1,8 +1,10 @@
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 
 import httpx
+from opentelemetry.trace import get_current_span
 
 from sentinel_llm.application.chat import (
     ChatResult,
@@ -13,6 +15,7 @@ from sentinel_llm.application.chat import (
 )
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.infrastructure.settings import Settings
+from sentinel_llm.infrastructure.telemetry import outbound
 
 
 async def _strip_cookies(request: httpx.Request) -> None:
@@ -106,12 +109,16 @@ class OpenAIProvider:
     async def complete(self, chat: ChatRequest) -> AsyncIterator[ChatResult]:
         accept = "text/event-stream" if chat.stream else "application/json"
         try:
+            started = perf_counter()
             async with self._client.stream(
                 "POST",
                 "chat/completions",
-                headers={"Accept": accept},
+                headers={"Accept": accept, **outbound()},
                 json=chat.model_dump(mode="json", exclude_unset=True),
             ) as response:
+                span = get_current_span()
+                span.set_attribute("upstream.headers_seconds", perf_counter() - started)
+                span.set_attribute("http.response.status_code", response.status_code)
                 if response.status_code != 200:
                     raise _status_error(response)
                 media_type = response.headers.get("content-type", "").partition(";")[0].strip()

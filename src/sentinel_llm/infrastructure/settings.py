@@ -1,7 +1,7 @@
 import re
 from decimal import Decimal
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import (
     AnyHttpUrl,
@@ -51,6 +51,17 @@ class Settings(BaseSettings):
 
     upstream_base_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:11434/v1")
     upstream_api_key: SecretStr = SecretStr("")
+    otlp_endpoint: AnyHttpUrl | None = None
+    trace_memory: bool = False
+    evaluation_sample_rate: float = Field(default=0.2, ge=0, le=1)
+    evaluation_queue_size: int = Field(default=128, ge=1, le=4096)
+    evaluation_backend: Literal["auto", "memory"] = "auto"
+    judge_base_url: AnyHttpUrl | None = None
+    judge_api_key: SecretStr = SecretStr("")
+    judge_model: str = Field(default="qwen2.5:7b", min_length=1, max_length=128)
+    judge_timeout_s: float = Field(default=15, gt=0, le=120)
+    drift_window: int = Field(default=20, ge=2, le=1000)
+    drift_threshold: float = Field(default=0.15, gt=0, le=1)
     auth_required: bool = False
     auth_secret: SecretStr = SecretStr("")
     tenants: dict[str, Budget] = {}
@@ -99,7 +110,12 @@ class Settings(BaseSettings):
     max_keepalive_connections: int = Field(default=20, ge=0)
 
     _url = field_validator("upstream_base_url")(valid_url)
-    _key = field_validator("upstream_api_key")(valid_key)
+    _key = field_validator("upstream_api_key", "judge_api_key")(valid_key)
+
+    @field_validator("otlp_endpoint", "judge_base_url")
+    @classmethod
+    def validate_optional_url(cls, url: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        return valid_url(url) if url is not None else None
 
     @model_validator(mode="after")
     def validate_billing(self) -> Self:

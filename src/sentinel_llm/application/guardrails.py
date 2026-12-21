@@ -27,6 +27,7 @@ from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.domain.injection import detect
 from sentinel_llm.domain.privacy import SECRET_FIELDS, Privacy
 from sentinel_llm.domain.routing import SemanticRouter
+from sentinel_llm.infrastructure.telemetry import current, stage
 
 
 def _strings(value: JsonValue) -> Iterator[str]:
@@ -113,16 +114,32 @@ class GuardedProvider:
         self, chat: ChatRequest, info: CacheInfo, trace: Trace, bill: Bill
     ) -> AsyncIterator[ChatResult]:
         privacy = Privacy(self._restore)
-        data = _prepare(chat)
-        rule, masked = await asyncio.gather(
-            asyncio.to_thread(detect, _strings(data)),
-            asyncio.to_thread(_protected, data, privacy),
-        )
-        if rule:
-            raise GatewayError(
-                403, "prompt_injection", "Request blocked by security policy.", rule=rule
+        with stage("security_guardrails") as span:
+            data = _prepare(chat)
+            rule, masked = await asyncio.gather(
+                asyncio.to_thread(detect, _strings(data)),
+                asyncio.to_thread(_protected, data, privacy),
             )
-        plan = await self._router.plan(masked)
+            span.set_attribute("security.blocked", bool(rule))
+            if rule:
+                raise GatewayError(
+                    403, "prompt_injection", "Request blocked by security policy.", rule=rule
+                )
+        observation = current.get()
+        last = masked.messages[-1]
+        if (
+            observation
+            and observation.sampled
+            and not info.no_store
+            and not privacy.has_entities
+            and last.role == "user"
+            and isinstance(last.content, str)
+            and len(last.content) <= 8192
+        ):
+            observation.question = last.content
+        with stage("semantic_router") as span:
+            plan = await self._router.plan(masked)
+            span.set_attribute("sentinel.route", plan.tier)
         primary = plan.targets[0]
         trace.route = plan.tier
         trace.provider = primary.provider
@@ -130,13 +147,19 @@ class GuardedProvider:
         routed = masked.model_copy(update={"model": primary.model})
         cache = self._cache
         lookup = None
-        if cache is not None and not privacy.has_entities:
-            lookup = await find(cache, routed, info, plan.vector)
-            if lookup is not None and lookup.answer is not None:
-                await bill.cached(primary)
-                yield replay(routed, lookup.answer)
-                return
+        with stage("semantic_cache") as span:
+            if cache is not None and not privacy.has_entities:
+                lookup = await find(cache, routed, info, plan.vector)
+            span.set_attribute("cache.result", info.status)
+            if info.similarity is not None:
+                span.set_attribute("cache.similarity", info.similarity)
+        if lookup is not None and lookup.answer is not None:
+            await bill.cached(primary)
+            yield replay(routed, lookup.answer)
+            return
         async with self._provider.complete(routed, plan, trace, bill) as result:
+            if observation and not result.cacheable:
+                observation.question = ""
             if not result.cacheable or trace.fallback:
                 info.status = "BYPASS"
                 lookup = None

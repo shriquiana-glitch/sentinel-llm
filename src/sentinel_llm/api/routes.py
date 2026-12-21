@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
 
 from sentinel_llm.application.auth import Authenticator
 from sentinel_llm.application.billing import Bill
@@ -21,8 +22,18 @@ from sentinel_llm.application.traffic import Limit, Traffic
 from sentinel_llm.domain.chat import ChatRequest
 from sentinel_llm.domain.finops import Principal, usd
 from sentinel_llm.infrastructure.ledger import Ledger
+from sentinel_llm.infrastructure.telemetry import Telemetry, stage
 
 router = APIRouter()
+
+
+@router.get("/metrics", include_in_schema=False)
+async def metrics(request: Request) -> Response:
+    telemetry: Telemetry = request.app.state.telemetry
+    return Response(
+        await telemetry.metrics.render(),
+        headers={"Content-Type": CONTENT_TYPE_LATEST, "Cache-Control": "no-store"},
+    )
 
 
 @router.get("/healthz")
@@ -69,12 +80,14 @@ async def open_completion(request: Request, chat: ChatRequest) -> AsyncIterator[
     identity = digest(["key", credential] if credential else ["ip", host])
     if user.authenticated:
         identity = digest(["principal", user.tenant, user.key_id])
-    limit = await traffic.take(identity)
-    request.state.limit = limit
-    if limit.retry_after:
-        raise GatewayError(
-            429, "rate_limit_exceeded", "Too many requests.", retry_after=str(limit.retry_after)
-        )
+    with stage("rate_limit") as span:
+        limit = await traffic.take(identity)
+        request.state.limit = limit
+        span.set_attribute("rate_limit.backend", limit.backend)
+        if limit.retry_after:
+            raise GatewayError(
+                429, "rate_limit_exceeded", "Too many requests.", retry_after=str(limit.retry_after)
+            )
     await bill.check()
     trace = Trace()
     request.state.routing = trace
