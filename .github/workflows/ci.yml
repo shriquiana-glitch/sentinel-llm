@@ -1,0 +1,56 @@
+name: Gateway CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Validate lockfile and install
+        run: |
+          uv lock --check
+          uv sync --locked
+      - name: Check lint, formatting and types
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+          uv run --locked mypy --strict
+      - name: Run offline unit and loopback integration tests
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: uv run --locked pytest -q --tb=short
+      - name: Build source distribution and wheel
+        run: uv build --no-sources
+      - name: Validate Compose and build the runtime image
+        run: |
+          docker compose --profile tracing --profile vector --profile postgres config --quiet
+          docker build --tag sentinel-llm:ci .
+      - name: Smoke test the packaged gateway and worker
+        run: |
+          docker run --rm --network none sentinel-llm:ci python -c 'import sentinel_llm.worker'
+          container=$(docker run -d --read-only --tmpfs /tmp -v /app/data \
+            -e SENTINEL_DATABASE_URL=sqlite+aiosqlite:////app/data/ci.db \
+            -e SENTINEL_CACHE_ENABLED=false sentinel-llm:ci)
+          trap 'docker logs "$container" && docker rm -fv "$container"' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" python -c \
+              'import urllib.request as u; assert b"ok" in u.urlopen("http://127.0.0.1:8000/healthz", timeout=2).read()'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1

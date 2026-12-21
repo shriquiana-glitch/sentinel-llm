@@ -21,3 +21,4 @@ htmlcov/
 .models/
 sentinel.db
 sentinel.db-*
+/benchmark.json

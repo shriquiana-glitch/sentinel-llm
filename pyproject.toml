@@ -27,15 +27,18 @@ dependencies = [
 dev = [
     "fakeredis[lua]>=2.31,<3",
     "mypy>=1.17,<3",
+    "psutil>=6,<8",
     "pytest>=8.4,<10",
     "pytest-asyncio>=1.1,<2",
     "ruff>=0.13,<1",
+    "types-psutil>=6",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra --strict-markers --strict-config"
 
 [tool.ruff]
@@ -49,7 +52,7 @@ select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RUF"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-files = ["src", "tests"]
+files = ["src", "tests", "benchmarks"]
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]

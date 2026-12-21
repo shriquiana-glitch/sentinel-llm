@@ -98,7 +98,7 @@ class QdrantCache:
                 config.upstream_api_key.get_secret_value(),
             ]
         )
-        self._order: deque[tuple[float, str]] = deque()
+        self._order: deque[str] = deque()
         self._write_lock = asyncio.Lock()
         self._last_cleanup = 0.0
 
@@ -147,23 +147,14 @@ class QdrantCache:
     async def store(self, lookup: Lookup, answer: str) -> None:
         async with self._write_lock:
             now = time()
-            if self.local:
-                evict: list[models.ExtendedPointId] = []
-                for expires, identifier in self._order:
-                    if expires > now and len(self._order) - len(evict) < self.capacity:
-                        break
-                    evict.append(identifier)
-                if evict:
-                    await self.client.delete(
-                        _COLLECTION, points_selector=models.PointIdsList(points=evict), wait=True
-                    )
-                    for _ in evict:
-                        self._order.popleft()
-            elif now - self._last_cleanup >= 60:
+            if not self.local and now - self._last_cleanup >= 60:
                 expired = models.FieldCondition(key="expires", range=models.Range(lte=now))
                 await self.client.delete(_COLLECTION, points_selector=models.Filter(must=[expired]))
                 self._last_cleanup = now
-            identifier = str(uuid4())
+            # Local Qdrant retains tombstones and vector slots after delete. Reuse
+            # the oldest slot at capacity. Queries always filter expired payloads.
+            recycle = self.local and len(self._order) >= self.capacity
+            identifier = self._order[0] if recycle else str(uuid4())
             point = models.PointStruct(
                 id=identifier,
                 vector=lookup.vector,
@@ -171,7 +162,9 @@ class QdrantCache:
             )
             await self.client.upsert(_COLLECTION, points=[point], wait=True)
             if self.local:
-                self._order.append((now + self.ttl, identifier))
+                if recycle:
+                    self._order.popleft()
+                self._order.append(identifier)
 
 
 @asynccontextmanager
